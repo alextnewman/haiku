@@ -19,6 +19,22 @@ static status_t
 mmc_bus_init(device_node* node, void** _device)
 {
 	CALLED();
+	TRACE("mmc_bus_init: node=%p\n", (void*)node);
+
+	// Dump parent attributes
+	device_node* parent = gDeviceManager->get_parent_node(node);
+	if (parent) {
+		TRACE("  parent: node=%p\n", (void*)parent);
+		device_attr* attr = NULL;
+		while (gDeviceManager->get_next_attr(parent, &attr) == B_OK && attr != NULL) {
+			TRACE("    [parent] '%s' type=%d ", attr->name, attr->type);
+			if (attr->type == B_STRING_TYPE) TRACE("'%s'", attr->value.string);
+			else if (attr->type == B_UINT16_TYPE) TRACE("%" B_PRIu16, attr->value.ui16);
+			TRACE("\n");
+		}
+		gDeviceManager->put_node(parent);
+	}
+
 	MMCBus* device = new(std::nothrow) MMCBus(node);
 	if (device == NULL) {
 		ERROR("Unable to allocate MMC bus\n");
@@ -27,12 +43,20 @@ mmc_bus_init(device_node* node, void** _device)
 
 	status_t result = device->InitCheck();
 	if (result != B_OK) {
-		TRACE("failed to set up mmc bus device object\n");
+		TRACE("failed to set up mmc bus device object: %s\n", strerror(result));
 		return result;
 	}
-	TRACE("MMC bus object created\n");
 
+	TRACE("MMC bus object created, MMCBus*=%p\n", device);
 	*_device = device;
+
+	// Card node registration deferred until after fDriverData is set on the
+	// MMC bus root node. Without this, nested probing for child drivers
+	// (mmc_disk) fails because get_driver(parent) returns B_OK but NULL
+	// fDriverData during init_driver execution.
+	TRACE("Registering deferred card node\n");
+	device->RegisterDeferredCard();
+
 	return B_OK;
 }
 
@@ -42,6 +66,7 @@ mmc_bus_uninit(void* _device)
 {
 	CALLED();
 	MMCBus* device = (MMCBus*)_device;
+	TRACE("mmc_bus_uninit: MMCBus*=%p\n", device);
 	delete device;
 }
 
@@ -50,6 +75,7 @@ static status_t
 mmc_bus_register_child(void* _device)
 {
 	// Nothing to do, child devices are registered by the scanning thread
+	CALLED();
 	return B_OK;
 }
 
@@ -61,10 +87,64 @@ mmc_bus_removed(void* _device)
 }
 
 
+static float
+mmc_bus_supports_parent(device_node* parent)
+{
+	TRACE("mmc_bus_supports_parent: node=%p\n", (void*)parent);
+
+	// Support card child nodes — they have B_DEVICE_BUS == "mmc" and a
+	// parent that is the sdhci_acpi bus node (which holds MMCBus*).
+	const char* bus;
+	if (gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, true) != B_OK) {
+		TRACE("  → no B_DEVICE_BUS attr found\n");
+		return 0.0f;
+	}
+	TRACE("  B_DEVICE_BUS='%s'\n", bus);
+	if (strcmp(bus, "mmc") != 0) {
+		TRACE("  → bus mismatch, expected 'mmc'\n");
+		return 0.0f;
+	}
+	TRACE("  → SUPPORTED (%.1f)\n", 0.8f);
+	return 0.8f;
+}
+
+
+static status_t
+mmc_bus_init_controller(device_node* node, void** _cookie)
+{
+	CALLED();
+
+	TRACE("mmc_bus_init_controller: node=%p\n", (void*)node);
+
+	// The card node's parent is the MMC bus root node. Its fDriverData holds
+	// the MMCBus* created by mmc_bus_init. Retrieve it here so get_driver() on
+	// this card node returns the correct MMCBus* cookie to consumers like
+	// mmc_disk. This eliminates the need for child drivers to walk up the tree
+	// to the SDHCI slot node — the MMCBus* is sufficient for all commands.
+	device_node* parent = gDeviceManager->get_parent_node(node);
+	if (parent == NULL) {
+		ERROR("mmc_bus: no parent node found\n");
+		return B_BAD_VALUE;
+	}
+
+	status_t status = gDeviceManager->get_driver(parent, NULL, _cookie);
+	gDeviceManager->put_node(parent);
+	if (status != B_OK || *_cookie == NULL) {
+		ERROR("mmc_bus: could not get MMCBus* from parent node (%s)\n",
+			strerror(status));
+		return status;
+	}
+
+	TRACE("  → stored MMCBus* %p as driver data\n", *_cookie);
+	return B_OK;
+}
+
+
 status_t
 mmc_bus_added_device(device_node* parent)
 {
 	CALLED();
+	TRACE("mmc_bus_added_device: parent=%p\n", (void*)parent);
 
 	device_attr attributes[] = {
 		{ B_DEVICE_BUS, B_STRING_TYPE, { .string = "mmc"}},
@@ -72,8 +152,10 @@ mmc_bus_added_device(device_node* parent)
 		{ NULL }
 	};
 
-	return gDeviceManager->register_node(parent, MMC_BUS_DEVICE_NAME,
+	status_t status = gDeviceManager->register_node(parent, MMC_BUS_DEVICE_NAME,
 		attributes, NULL, NULL);
+	TRACE("  → register_node: %s\n", strerror(status));
+	return status;
 }
 
 
@@ -83,13 +165,9 @@ mmc_bus_execute_command(device_node* node, void* cookie, uint16_t rca,
 {
 	TRACE("In mmc_bus_execute_command\n");
 
-	MMCBus* bus = (MMCBus*)cookie;
+	MMCBus* bus = reinterpret_cast<MMCBus*>(cookie);
 
-	bus->AcquireBus();
-	status_t error = bus->ExecuteCommand(rca, command, argument, result);
-	bus->ReleaseBus();
-
-	return error;
+	return bus->ExecuteCommand(rca, command, argument, result);
 }
 
 
@@ -97,25 +175,18 @@ static status_t
 mmc_bus_do_io(device_node* node, void* cookie, uint16_t rca, uint8_t command,
 	IOOperation* operation, bool offsetAsSectors)
 {
-	MMCBus* bus = (MMCBus*)cookie;
-	status_t result = B_OK;
+	MMCBus* bus = reinterpret_cast<MMCBus*>(cookie);
 
-	bus->AcquireBus();
-	result = bus->DoIO(rca, command, operation, offsetAsSectors);
-	bus->ReleaseBus();
-
-	return result;
+	return bus->DoIO(rca, command, operation, offsetAsSectors);
 }
 
 
 static void
 mmc_bus_set_width(device_node* node, void* cookie, int width)
 {
-	MMCBus* bus = (MMCBus*)cookie;
+	MMCBus* bus = reinterpret_cast<MMCBus*>(cookie);
 
-	bus->AcquireBus();
 	bus->SetBusWidth(width);
-	bus->ReleaseBus();
 }
 
 
@@ -162,11 +233,12 @@ mmc_device_interface mmc_bus_controller_module = {
 			&std_ops
 		},
 
-		NULL, // supported devices
-		mmc_bus_added_device,
-		NULL,
-		NULL,
-		NULL
+		mmc_bus_supports_parent, // supported devices
+		mmc_bus_added_device,    // register_device (for bus root nodes)
+		mmc_bus_init_controller, // init_driver — stores MMCBus* as driver data
+		NULL,                    // register_child_devices
+		NULL,                    // rescan
+		NULL                     // device_removed
 	},
 	mmc_bus_execute_command,
 	mmc_bus_do_io,

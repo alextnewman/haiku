@@ -11,6 +11,7 @@
 #include <new>
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,7 +29,7 @@
 #include <AutoDeleter.h>
 
 
-#define TRACE_MMC_DISK
+//#define TRACE_MMC_DISK
 #ifdef TRACE_MMC_DISK
 #	define TRACE(x...) dprintf("\33[33mmmc_disk:\33[0m " x)
 #else
@@ -47,31 +48,145 @@ static const uint32 kBlockSize = 512; // FIXME get it from the CSD
 static device_manager_info* sDeviceManager;
 
 
+// ============================================================================
+// mmc_disk_csd — decodes a CMD9 response (128-bit CSD register).
+// The SDHCI controller writes the 128-bit CSD directly into this struct.
+// On little-endian x86_64, bits[0] = first 8 bytes, bits[1] = next 8 bytes.
+// Bit positions match the master branch's proven extraction logic.
+// ============================================================================
+
 struct mmc_disk_csd {
-	// The content of this register is described in Physical Layer Simplified
-	// Specification Version 8.00, section 5.3
+	// 128-bit CSD register — controller writes directly into this buffer.
 	uint64 bits[2];
 
-	uint8 structure_version() { return bits[1] >> 54; }
-	uint8 read_bl_len() { return (bits[1] >> 8) & 0xF; }
-	uint32 c_size()
+	// CSD structure version: 0 = V1.0 (SDSC), 1 = V2.0 (SDHC/SDXC)
+	uint8 structure_version() const { return bits[1] >> 54; }
+
+	// Max read data block length: 2^read_bl_len bytes
+	uint8 read_bl_len() const { return (bits[1] >> 8) & 0xF; }
+
+	// Device size factor — encoding differs by CSD version.
+	// V1 (SDSC): 12-bit field spanning bits[0]:[54:61] | bits[1]:[0:1]
+	// V2 (SDHC): 22-bit field in bits[0]:[40:61]
+	uint32 c_size() const
 	{
 		if (structure_version() == 0)
 			return ((bits[0] >> 54) & 0x3FF) | ((bits[1] & 0x3) << 10);
-		if (structure_version() == 1)
-			return (bits[0] >> 40) & 0x3FFFFF;
-		return ((bits[0] >> 40) & 0xFFFFFF) | ((bits[1] & 0xF) << 24);
+		// SDHC: C_SIZE is 22 bits, capacity = (C_SIZE + 1) × 512 KB
+		return (bits[0] >> 40) & 0x3FFFFF;
 	}
 
-	uint8 c_size_mult()
+	// Device size multiplier — only used for CSD V1 (SDSC).
+	// For V2+ this field is not present; we return 8 as a sentinel.
+	uint8 c_size_mult() const
 	{
 		if (structure_version() == 0)
 			return (bits[0] >> 39) & 0x7;
-		// In later versions this field is not present in the structure and a
-		// fixed value is used.
 		return 8;
 	}
 };
+
+
+// ============================================================================
+// mmc_disk_ext_csd — decodes EXT_CSD byte fields from MMC_SEND_EXT_CSD (CMD8).
+// Only stores the fields we need for geometry computation.
+// ============================================================================
+
+struct mmc_disk_ext_csd {
+	uint8 data[512];
+
+	// DEVICE_CAPACITY field — bytes 236-239 (big-endian uint32_t).
+	// Per JESD84-B51: capacity = (value + 1) × 512 bytes when
+	// EXT_CSD_CLASS_6_CAP[185] == 0x01.
+	uint32_t device_capacity() const
+	{
+		return (static_cast<uint32_t>(data[236]) << 24)
+		     | (static_cast<uint32_t>(data[237]) << 16)
+		     | (static_cast<uint32_t>(data[238]) << 8)
+		     | static_cast<uint32_t>(data[239]);
+	}
+
+	uint8 ext_csd_revision() const { return data[192]; }
+};
+
+
+// ============================================================================
+// compute_geometry_from_csd — computes device_geometry from a CSD register.
+//
+// SDHC/SDXC (CSD V2): capacity = (C_SIZE + 1) × 512 KB (spec §5.3.3)
+// SDSC  (CSD V1): capacity = (C_SIZE + 1) × MULT × 2^READ_BL_LEN
+//                  where MULT = 2^(C_SIZE_MULT + 2)
+// ============================================================================
+
+static status_t
+compute_geometry_from_csd(const mmc_disk_csd& csd, card_type type,
+	device_geometry* geometry)
+{
+	uint8 ver = csd.structure_version();
+
+	if (ver > 2) {
+		ERROR("Unknown CSD version %d — cannot compute geometry\n", ver);
+		return B_NOT_SUPPORTED;
+	}
+
+	geometry->device_type = B_DISK;
+	geometry->removable = true;
+	geometry->read_only = false;
+	geometry->write_once = false;
+
+	uint32 cSize = csd.c_size();
+
+	if (type == CARD_TYPE_SDHC || ver >= 1) {
+		// SDHC/SDXC: C_SIZE encodes capacity in 512 KB units.
+		// capacity = (C_SIZE + 1) × 512 × 1024 bytes
+		geometry->bytes_per_sector = 512;
+		geometry->sectors_per_track = cSize + 1;
+		geometry->cylinder_count = 1;
+		geometry->head_count = 1024;
+	} else {
+		// SDSC (CSD V1): CHS-style formula.
+		// capacity = (C_SIZE + 1) × 2^(C_SIZE_MULT + 2) × 2^READ_BL_LEN
+		geometry->bytes_per_sector = 1 << csd.read_bl_len();
+		geometry->sectors_per_track = cSize + 1;
+		geometry->cylinder_count = 1 << (csd.c_size_mult() + 2);
+		geometry->head_count = 1;
+	}
+
+	return B_OK;
+}
+
+
+// ============================================================================
+// compute_geometry_from_ext_csd — computes device_geometry from EXT_CSD.
+// For MMC_EXT_CAPACITY cards: capacity is in bytes 236-239.
+// ============================================================================
+
+static status_t
+compute_geometry_from_ext_csd(const mmc_disk_ext_csd& extCsd,
+	device_geometry* geometry)
+{
+	geometry->device_type = B_DISK;
+	geometry->removable = false; // eMMC is embedded
+	geometry->read_only = false;
+	geometry->write_once = false;
+	geometry->bytes_per_sector = 512;
+
+	// EXT_CSD bytes 236-239: DEVICE_CAPACITY (big-endian uint32_t).
+	// Per JESD84-B51, when EXT_CSD_CLASS_6_CAP[185] == 0x01:
+	//   capacity = (value + 1) × 512 bytes
+	uint32 capacitySectors = extCsd.device_capacity() + 1;
+
+	// Use conventional CHS values for large devices.
+	geometry->sectors_per_track = 63;
+	geometry->head_count = 16;
+	geometry->cylinder_count = static_cast<uint32>(capacitySectors / (63 * 16));
+
+	TRACE("EXT_CSD capacity: %" PRIu32 " sectors (%" PRIu64 " bytes)\n",
+		capacitySectors,
+		static_cast<uint64>(static_cast<off_t>(capacitySectors) * geometry->bytes_per_sector));
+
+	return B_OK;
+}
 
 
 static float
@@ -97,15 +212,24 @@ mmc_disk_supports_device(device_node* parent)
 		return -1;
 	}
 
-	if (deviceType == CARD_TYPE_SD)
-		TRACE("SD card found, parent: %p\n", parent);
-	else if (deviceType == CARD_TYPE_SDHC)
-		TRACE("SDHC card found, parent: %p\n", parent);
-	else if (deviceType == CARD_TYPE_SDIO) {
-		// Ignore silently, since it is not mass storage and should be handled by other drivers
-		return 0.0;
-	} else
-		return 0.0;
+	switch (deviceType) {
+		case CARD_TYPE_SD:
+			TRACE("SD card found, parent: %p\n", parent);
+			break;
+		case CARD_TYPE_SDHC:
+			TRACE("SDHC card found, parent: %p\n", parent);
+			break;
+		case CARD_TYPE_MMC:
+		case CARD_TYPE_MMC_EXTENDED_CAPACITY:
+			TRACE("MMC/eMMC card found, parent: %p\n", parent);
+			break;
+		case CARD_TYPE_SDIO:
+			// Ignore silently, since it is not mass storage and should be
+			// handled by other drivers
+			return 0.0;
+		default:
+			return 0.0;
+	}
 
 	return 0.8;
 }
@@ -153,76 +277,58 @@ mmc_disk_execute_iorequest(void* data, IOOperation* operation)
 static status_t
 mmc_block_get_geometry(mmc_disk_driver_info* info, device_geometry* geometry)
 {
-	struct mmc_disk_csd csd;
 	TRACE("Get geometry\n");
-	status_t error = info->mmc->execute_command(info->parent, info->parentCookie, 0, SEND_CSD,
-		info->rca << 16, (uint32_t*)&csd);
-	if (error != B_OK) {
-		TRACE("Could not get CSD! %s\n", strerror(error));
-		return error;
+
+	if (info->geometry.bytes_per_sector != 0) {
+		// Geometry already populated by init_driver — just copy it.
+		memcpy(geometry, &info->geometry, sizeof(device_geometry));
+		TRACE("Geometry already set: %" PRIu64 " bytes\n",
+			static_cast<uint64>(info->DeviceSize()));
+		return B_OK;
 	}
 
-	TRACE("CSD: %" PRIx64 " %" PRIx64 "\n", csd.bits[0], csd.bits[1]);
+	// Fallback: compute geometry from hardware. This should rarely be needed
+	// since init_driver now reads CSD/EXT_CSD directly for all card types.
+	switch (info->cardType) {
+		case CARD_TYPE_SD:
+		case CARD_TYPE_SDHC:
+		case CARD_TYPE_MMC: {
+			mmc_disk_csd csd;
+			status_t error = info->mmc->execute_command(info->parent,
+				info->parentCookie, 0, SEND_CSD,
+				static_cast<uint32>(info->rca) << 16,
+				reinterpret_cast<uint32*>(&csd));
+			if (error != B_OK) {
+				TRACE("Could not get CSD! %s\n", strerror(error));
+				return error;
+			}
 
-	if (csd.structure_version() >= 3) {
-		TRACE("unknown CSD version %d\n", csd.structure_version());
-		return B_NOT_SUPPORTED;
+			TRACE("CSD: %" PRIx64 " %" PRIx64 "\n",
+				csd.bits[0], csd.bits[1]);
+
+			return compute_geometry_from_csd(csd, static_cast<card_type>(info->cardType), geometry);
+		}
+
+		case CARD_TYPE_MMC_EXTENDED_CAPACITY: {
+			mmc_disk_ext_csd extCsd;
+			memset(&extCsd, 0, sizeof(extCsd));
+
+			status_t error = info->mmc->execute_command(info->parent,
+				info->parentCookie, 0, MMC_SEND_EXT_CSD,
+				static_cast<uint32>(info->rca) << 16 | 236,
+				reinterpret_cast<uint32*>(&extCsd.data));
+			if (error != B_OK) {
+				TRACE("Could not get EXT_CSD! %s\n", strerror(error));
+				return error;
+			}
+
+			return compute_geometry_from_ext_csd(extCsd, geometry);
+		}
+
+		default:
+			ERROR("Unknown card type %d for geometry fallback\n", info->cardType);
+			return B_BAD_DATA;
 	}
-
-	geometry->bytes_per_sector = 1 << csd.read_bl_len();
-	geometry->sectors_per_track = csd.c_size() + 1;
-	geometry->cylinder_count = 1 << (csd.c_size_mult() + 2);
-	geometry->head_count = 1;
-	geometry->device_type = B_DISK;
-	geometry->removable = true; // TODO detect eMMC which isn't
-	geometry->read_only = false; // TODO check write protect switch?
-	geometry->write_once = false;
-
-	// This function will be called before all data transfers, so we use this
-	// opportunity to switch the card to 4-bit data transfers (instead of the
-	// default 1 bit mode)
-	uint32_t cardStatus = 0;
-	status_t status = B_OK;
-
-	// TODO have the card type at hand instead of using the csd version here
-	if (csd.structure_version() < 3) {
-		const uint32 k4BitMode = 2;
-		info->mmc->execute_command(info->parent, info->parentCookie, info->rca,
-			SD_APP_CMD, info->rca << 16, &cardStatus);
-		status = info->mmc->execute_command(info->parent, info->parentCookie, info->rca,
-			SD_SET_BUS_WIDTH, k4BitMode, &cardStatus);
-	} else {
-		// TODO according to the eMMC spec, we should first run a test with CMD19 and CMD14 to
-		// determine if the 4-bit (and possibly the 8-bit) bus is wired, and also check if we need
-		// to switch to a different POWER_CLASS. See Jedec 84-B50 appendix A.6.3
-		//
-		// Command parameters for CMD6 (SWITCH):
-		// bits 31-26: set to 0
-		// bits 25-24: access (3 = write byte)
-		// bits 23-16: index (B7 = 183 in decimal is the offset of BUS_WIDTH in the EXT_CSD register)
-		// bits 15-8: value (1 = 4 bit mode)
-		// bits 7-3: set to 0
-		// bits 2-0: command set (kee using command set 0)
-		//
-		// See chapter 7.4.61 of the JEDEC spec as well as table 41 in section 6.10.4.
-		//
-		// The application note A.6.3 just gives the "magic" value to use without details as below:
-		const uint32 k4BitMode = 0x3B70100;
-		status = info->mmc->execute_command(info->parent, info->parentCookie, info->rca,
-			MMC_SWITCH, k4BitMode, &cardStatus);
-	}
-
-	TRACE("Card status after switching to 4 bit mode: %08x\n", cardStatus);
-
-	if (status == B_OK) {
-		// From now on we use 4 bit mode
-		TRACE("Switch to 4 bit mode for data transfers\n");
-		info->mmc->set_bus_width(info->parent, info->parentCookie, 4);
-	} else {
-		TRACE("Switching to 4 bit mode failed: %s\n", strerror(status));
-	}
-
-	return B_OK;
 }
 
 
@@ -238,36 +344,61 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 
 	memset(info, 0, sizeof(*info));
 
-	void* unused2;
 	info->node = node;
-	info->parent = sDeviceManager->get_parent_node(info->node);
-	sDeviceManager->get_driver(info->parent, (driver_module_info **)&info->mmc,
-		&unused2);
 
-	// We need to grab the bus cookie as well
-	// FIXME it would be easier if that was available from the get_driver call
-	// above directly, but currently it isn't.
-	device_node* busNode = sDeviceManager->get_parent_node(info->parent);
-	driver_module_info* unused;
-	sDeviceManager->get_driver(busNode, &unused, &info->parentCookie);
-	sDeviceManager->put_node(busNode);
+	// Get the parent (card) node. The card's driver module (mmc_bus_controller_module)
+	// was initialized by mmc_bus_init_controller which stored MMCBus* as fDriverData.
+	device_node* parent = sDeviceManager->get_parent_node(node);
+	if (parent == NULL) {
+		ERROR("MMC disk: parent node is NULL\n");
+		free(info);
+		return B_BAD_VALUE;
+	}
+	info->parent = parent;
 
-	TRACE("MMC bus handle: %p %s\n", info->mmc, info->mmc->info.info.name);
+	// Get the mmc_device_interface AND its cookie (MMCBus*) from the card's driver.
+	// The cookie was stored by mmc_bus_init_controller which read MMCBus* from the
+	// MMC bus root node's fDriverData. This eliminates the need to walk up to the
+	// SDHCI slot node — MMCBus* is all we need for commands and I/O.
+	void* driverCookie = NULL;
+	status_t result = sDeviceManager->get_driver(parent,
+			reinterpret_cast<driver_module_info**>(static_cast<void*>(&info->mmc)),
+			&driverCookie);
+	if (result != B_OK || info->mmc == NULL) {
+		ERROR("MMC disk: could not get mmc_device_interface from parent node (%s)\n",
+			strerror(result));
+		sDeviceManager->put_node(parent);
+		free(info);
+		return result;
+	}
+
+	if (driverCookie == NULL) {
+		ERROR("MMC disk: card node has no driver cookie (mmc_bus_init_controller failed?)\n");
+		sDeviceManager->put_node(parent);
+		free(info);
+		return B_BAD_VALUE;
+	}
+
+	info->parentCookie = driverCookie;
 
 	if (sDeviceManager->get_attr_uint16(node, kMmcRcaAttribute, &info->rca,
 			true) != B_OK) {
 		TRACE("MMC card node has no RCA attribute\n");
+		sDeviceManager->put_node(info->parent);
 		free(info);
 		return B_BAD_DATA;
 	}
 
 	uint8_t deviceType;
-	if (sDeviceManager->get_attr_uint8(info->parent, kMmcTypeAttribute,
+	if (sDeviceManager->get_attr_uint8(node, kMmcTypeAttribute,
 			&deviceType, true) != B_OK) {
 		ERROR("Could not get device type\n");
+		sDeviceManager->put_node(info->parent);
 		free(info);
 		return B_BAD_DATA;
 	}
+
+	info->cardType = deviceType;
 
 	// SD and MMC cards use byte offsets for IO commands, later ones (SDHC,
 	// SDXC, ...) use sectors.
@@ -284,6 +415,7 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 	info->dmaResource = new(std::nothrow) DMAResource;
 	if (info->dmaResource == NULL) {
 		TRACE("Failed to allocate DMA resource");
+		sDeviceManager->put_node(info->parent);
 		free(info);
 		return B_NO_MEMORY;
 	}
@@ -293,6 +425,7 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 	if (error != B_OK) {
 		TRACE("Failed to init DMA resource");
 		delete info->dmaResource;
+		sDeviceManager->put_node(info->parent);
 		free(info);
 		return error;
 	}
@@ -301,6 +434,7 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 	if (info->scheduler == NULL) {
 		TRACE("Failed to allocate scheduler");
 		delete info->dmaResource;
+		sDeviceManager->put_node(info->parent);
 		free(info);
 		return B_NO_MEMORY;
 	}
@@ -310,6 +444,7 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 		TRACE("Failed to init scheduler");
 		delete info->scheduler;
 		delete info->dmaResource;
+		sDeviceManager->put_node(info->parent);
 		free(info);
 		return error;
 	}
@@ -317,7 +452,113 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 
 	memset(&info->geometry, 0, sizeof(info->geometry));
 
-	TRACE("MMC card device initialized for RCA %x\n", info->rca);
+	// Read CSD or EXT_CSD directly to compute geometry. This is the authoritative
+	// source — no cached attributes, no endianness confusion from attribute round-trips.
+	switch (info->cardType) {
+		case CARD_TYPE_SD:
+		case CARD_TYPE_SDHC:
+		case CARD_TYPE_MMC: {
+			// Read CSD register via CMD9 for SD/SDHC/MMC cards.
+			// The SDHCI controller writes the 128-bit CSD directly into
+			// the struct buffer — no byte-swapping needed on LE x86_64.
+			mmc_disk_csd csd;
+			status_t status = info->mmc->execute_command(info->parent,
+				info->parentCookie, 0, SEND_CSD,
+				static_cast<uint32>(info->rca) << 16,
+				reinterpret_cast<uint32*>(&csd));
+			if (status != B_OK) {
+				ERROR("Failed to read CSD: %s\n", strerror(status));
+				sDeviceManager->put_node(info->parent);
+				delete info->scheduler;
+				delete info->dmaResource;
+				free(info);
+				return status;
+			}
+
+			TRACE("CSD: %" PRIx64 " %" PRIx64 "\n",
+				csd.bits[0], csd.bits[1]);
+			TRACE("CSD parsed: struct_ver=%u, read_bl_len=%u, c_size=%u, "
+				"c_size_mult=%u\n",
+				csd.structure_version(), csd.read_bl_len(),
+				csd.c_size(), csd.c_size_mult());
+
+			status = compute_geometry_from_csd(csd, static_cast<card_type>(info->cardType),
+				&info->geometry);
+			if (status != B_OK) {
+				ERROR("Cannot compute geometry from CSD: %s\n", strerror(status));
+				sDeviceManager->put_node(info->parent);
+				delete info->scheduler;
+				delete info->dmaResource;
+				free(info);
+				return status;
+			}
+
+			TRACE("Geometry from CSD: bps=%u spt=%u cyl=%u head=%u "
+				"devsize=%" PRIu64 "\n",
+				info->geometry.bytes_per_sector,
+				info->geometry.sectors_per_track,
+				info->geometry.cylinder_count,
+				info->geometry.head_count,
+				static_cast<uint64>(info->DeviceSize()));
+			break;
+		}
+
+		case CARD_TYPE_MMC_EXTENDED_CAPACITY: {
+			// eMMC EXT_CAPACITY: read EXT_CSD via MMC_SEND_EXT_CSD (CMD8).
+			// Argument = RCA << 16 | index (byte offset to read from).
+			mmc_disk_ext_csd extCsd;
+			memset(&extCsd, 0, sizeof(extCsd));
+
+			status_t status = info->mmc->execute_command(info->parent,
+				info->parentCookie, 0, MMC_SEND_EXT_CSD,
+				static_cast<uint32>(info->rca) << 16 | 236,
+				reinterpret_cast<uint32*>(&extCsd.data));
+			if (status != B_OK) {
+				ERROR("Failed to read EXT_CSD: %s\n", strerror(status));
+				sDeviceManager->put_node(info->parent);
+				delete info->scheduler;
+				delete info->dmaResource;
+				free(info);
+				return status;
+			}
+
+			TRACE("EXT_CSD rev: %d, capacity bytes: %" PRIx8 " %" PRIx8
+				" %" PRIx8 " %" PRIx8 "\n", extCsd.ext_csd_revision(),
+				extCsd.data[236], extCsd.data[237], extCsd.data[238],
+				extCsd.data[239]);
+
+			status = compute_geometry_from_ext_csd(extCsd, &info->geometry);
+			if (status != B_OK) {
+				ERROR("Cannot compute geometry from EXT_CSD: %s\n", strerror(status));
+				sDeviceManager->put_node(info->parent);
+				delete info->scheduler;
+				delete info->dmaResource;
+				free(info);
+				return status;
+			}
+
+			TRACE("Geometry from EXT_CSD: bps=%u spt=%u cyl=%u head=%u "
+				"devsize=%" PRIu64 "\n",
+				info->geometry.bytes_per_sector,
+				info->geometry.sectors_per_track,
+				info->geometry.cylinder_count,
+				info->geometry.head_count,
+				static_cast<uint64>(info->DeviceSize()));
+			break;
+		}
+
+		default:
+			ERROR("Unknown card type %d — cannot compute geometry\n",
+				info->cardType);
+			sDeviceManager->put_node(info->parent);
+			delete info->scheduler;
+			delete info->dmaResource;
+			free(info);
+			return B_BAD_DATA;
+	}
+
+	TRACE("MMC card device initialized for RCA %x, size: %" PRIu64 " bytes\n",
+		info->rca, static_cast<uint64>(info->DeviceSize()));
 	*cookie = info;
 	return B_OK;
 }
@@ -340,6 +581,13 @@ mmc_disk_register_child_devices(void* _cookie)
 {
 	CALLED();
 	mmc_disk_driver_info* info = (mmc_disk_driver_info*)_cookie;
+
+	// Guard: if parentCookie is NULL, init_driver failed or was interrupted.
+	if (info->parentCookie == NULL) {
+		TRACE("mmc_disk_register_child_devices: parentCookie is NULL, aborting\n");
+		return B_BAD_VALUE;
+	}
+
 	status_t status;
 
 	int32 id = sDeviceManager->create_id(MMC_DEVICE_ID_GENERATOR);

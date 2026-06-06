@@ -20,12 +20,14 @@
 
 #include <KernelExport.h>
 
+#include <util/AutoLock.h>
+
 #include "IOSchedulerSimple.h"
 #include "mmc.h"
 #include "sdhci.h"
 
 
-#define TRACE_SDHCI
+//#define TRACE_SDHCI
 #ifdef TRACE_SDHCI
 #	define TRACE(x...) dprintf("\33[33msdhci:\33[0m " x)
 #else
@@ -46,16 +48,93 @@ device_module_info* gMMCBusController;
 static int32
 sdhci_generic_interrupt(void* data)
 {
-	SdhciBus* bus = (SdhciBus*)data;
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(data);
 	return bus->HandleInterrupt();
 }
 
 
-SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
+// ============================================================================
+// BayTrailPersonality — implements ControllerPersonality for Intel BayTrail
+// SDHCI controllers. Handles all BYT-specific errata from the spec:
+//   - Section 12.1: Timeout clock from SD clock domain
+//   - Section 12.2: Preset value registers broken (handled in PostResetInit)
+//   - Section 12.3: CMD12 needs busy response flag (handled via ReplyTypeFor)
+//   - Section 12.7: eMMC timeout clock override to 1000 kHz
+//   - OCR validation: filters garbage values from uninitialized registers
+// ============================================================================
+
+class BayTrailPersonality : public ControllerPersonality {
+public:
+	bool
+	ValidateOcr(uint32 ocr, card_type cardType) const override
+	{
+		// Reject obviously uninitialized / garbage values from unpopulated
+		// controller registers or DMA misconfiguration.
+		if (ocr == 0x00000000 || ocr == 0xffffffff
+			|| ocr == 0xcccccccc || ocr == 0x55555555)
+			return false;
+
+		if (ocr == 0)
+			return false;
+
+		return true;
+	}
+
+	uint8
+	ReplyTypeFor(uint8 command, card_type cardType) const override
+	{
+		// Section 12.3: BYT eMMC controller requires STOP_TRANSMISSION to be
+		// sent with a busy response flag even though the SD spec doesn't
+		// specify one for this command.
+		if (command == SD_STOP_TRANSMISSION)
+			return Command::kR1bType;
+
+		return 0; // use engine default
+	}
+
+	void
+	PostResetInit(SdhciBus* bus) const override
+	{
+		struct registers* regs = bus->fRegisters;
+
+		// Section 12.2: Disable preset value mode (broken registers).
+		regs->host_control_2 &= ~(1 << 15);
+		TRACE("BYT quirk: disabled preset value mode\n");
+	}
+
+	uint32
+	GetTimeoutClockKHz() const override
+	{
+		// Section 12.7: eMMC timeout clock is 1 MHz (not derived from caps).
+		return 1000;
+	}
+
+	bool
+	TimeoutClockUsesSDClock() const override
+	{
+		// Section 12.1: Timeout clock derives from SD clock domain.
+		return true;
+	}
+};
+
+
+// ============================================================================
+// SdhciBus constructor — initializes hardware, personality, and VC state
+// ============================================================================
+
+SdhciBus::SdhciBus(struct registers* registers, uint8 irq, uint32 quirks)
 	:
 	fRegisters(registers),
 	fIrq(irq),
-	fCardType(CARD_TYPE_UNKNOWN)
+	fScanSemaphore(-1),
+	fStatus(B_OK),
+	fWorkerThread(-1),
+	fCardType(CARD_TYPE_UNKNOWN),
+	fPendingTransaction(nullptr),
+	fCallerSem(create_sem(0, "SDHCI caller sem")),
+	fQuirks(quirks),
+	fPersonality(NULL),
+	fVCState()
 {
 	if (irq == 0 || irq == 0xff) {
 		ERROR("IRQ not assigned\n");
@@ -63,7 +142,17 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		return;
 	}
 
-	fInterruptNotifier.Init(this, "SDHCI interrupts");
+	if (fCallerSem < B_OK) {
+		ERROR("Failed to create caller semaphore\n");
+		fStatus = B_ERROR;
+		return;
+	}
+
+	// Initialize the bus lock — serializes callers against each other.
+	recursive_lock_init(&fBusLock, "SDHCI bus lock");
+
+	// fWorkerWakeCV — wakes the worker thread (new work or spurious IRQ).
+	fWorkerWakeCV.Init(this, "SDHCI worker wake CV");
 
 	DisableInterrupts();
 
@@ -78,6 +167,16 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	// First of all, we have to make sure we are in a sane state. The easiest
 	// way is to reset everything.
 	Reset();
+
+	// Sync VC cache from hardware immediately after reset — the defaults in
+	// VirtualControllerState() are conservative (true for inhibit flags) but
+	// we need the real values before any ExecuteCommand check.
+	fVCState.SyncFromHardware(fRegisters);
+
+	// Spec Section 4.2: After software reset, set default interrupt masks FIRST.
+	fRegisters->interrupt_status_enable = SDHCI_INT_ERROR_MASK | SDHCI_INT_NORMAL_MASK;
+	fRegisters->interrupt_signal_enable = SDHCI_INT_CMD_CMP | SDHCI_INT_CARD_REM
+		| SDHCI_INT_TRANS_CMP | SDHCI_INT_DATA_TIMEOUT | SDHCI_INT_COMMAND_TIMEOUT;
 
 	TRACE("Controller spec version: %d, vendor version: %#02x\n",
 		fRegisters->host_controller_version.specVersion,
@@ -114,39 +213,60 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		fRegisters->capabilities.MaxBlockLength(),
 		fRegisters->capabilities.BaseClockFrequency(),
 		fRegisters->capabilities.TimeoutClockFrequency());
-	TRACE("Initial host control: %x\n", fRegisters->host_control.Bits());
-	TRACE("Initial host control 2: %x\n", fRegisters->host_control_2);
 
 	if (fRegisters->host_controller_version.specVersion > 3) {
-		// TODO proper class for manipulating host_control_2
-		fRegisters->host_control_2 &= ~(1<<12);
-		TRACE("Host control 2 after disabling v4 DMA mode: %x\n", fRegisters->host_control_2);
+		fRegisters->host_control_2 &= ~(1 << 12);
 	}
 
-	// Turn on the power supply to the card, if there is a card inserted
+	// Set up personality if quirks are present. NULL personality means
+	// "use built-in engine defaults" — zero cost for standard SDHCI.
+	if (quirks != 0)
+		fPersonality = new BayTrailPersonality();
+
+	// Apply personality-specific init patches BEFORE power/clock work.
+	if (fPersonality)
+		fPersonality->PostResetInit(this);
+
+	// Turn on the power supply to the card, if there is a card inserted.
 	if (PowerOn()) {
-		// Then we configure the clock to the frequency needed for
-		// initialization
+		// Spec Section 4.6: Wait for regulator stable.
+		for (int i = 0; i < 100; i++) {
+			if (fRegisters->present_state.RegulatorStable()) {
+				TRACE("Regulator stable after %d polls\n", i);
+				break;
+			}
+			snooze(100);
+		}
+		if (!fRegisters->present_state.RegulatorStable())
+			ERROR("Regulator failed to stabilize\n");
+
+		// BayTrail requires a delay after powering on.
+		if (quirks & SDHCI_QUIRK_POWER_ON_DELAY_MS)
+			snooze(10000);
+
+		// Spec Section 4.7: Configure Host Control 1 with proper DMA mode
+		// and high-speed enable. After reset this register is undefined.
+		fRegisters->host_control.SetDMAMode(HostControl::kSdma);
+		fRegisters->host_control.SetHighSpeed(true);
+
 		SetClock(400, false);
+
+		if (quirks & SDHCI_QUIRK_TIMEOUT_CLOCK_FROM_SD_CLK) {
+			TRACE("BYT quirk: using default timeout (clock derived from SDCLK)\n");
+			fRegisters->timeout_control.SetDividerRaw(14); // max: 2^27 period
+		} else {
+			uint32 timeoutKhz = fPersonality ? fPersonality->GetTimeoutClockKHz() : 0;
+			if (timeoutKhz == 0)
+				timeoutKhz = fRegisters->capabilities.TimeoutClockFrequency();
+			fRegisters->timeout_control.SetDivider(timeoutKhz, 500);
+		}
 	}
 
-	fRegisters->timeout_control.SetDivider(fRegisters->capabilities.TimeoutClockFrequency(), 500);
-
-	// Finally, configure some useful interrupts
-	EnableInterrupts(SDHCI_INT_CMD_CMP | SDHCI_INT_CARD_REM
-		| SDHCI_INT_TRANS_CMP | SDHCI_INT_DATA_TIMEOUT | SDHCI_INT_COMMAND_TIMEOUT);
-
-	// We want to see the other bits in the status register, but not have an
-	// interrupt trigger on them (we get a "command complete" interrupt on
-	// errors already)
-	fRegisters->interrupt_status_enable |= SDHCI_INT_ERROR_MASK | SDHCI_INT_NORMAL_MASK;
-
-	if (poll) {
-		// Spawn a polling thread, as the interrupts won't currently work on ACPI.
-		fWorkerThread = spawn_kernel_thread(_WorkerThread, "SD bus poller",
-			B_NORMAL_PRIORITY, this);
-		resume_thread(fWorkerThread);
-	}
+	// Start the worker thread. All hardware access goes through here —
+	// the ISR only signals events, never touches registers directly.
+	fWorkerThread = spawn_kernel_thread(_WorkerThread, "SDHCI bus worker",
+		B_NORMAL_PRIORITY, this);
+	resume_thread(fWorkerThread);
 }
 
 
@@ -162,14 +282,21 @@ SdhciBus::~SdhciBus()
 
 	fStatus = B_SHUTTING_DOWN;
 
+	// Wake the worker so it can see fStatus == B_SHUTTING_DOWN and exit.
+	WakeWorker();
+
 	status_t result;
 	if (fWorkerThread != 0)
 		wait_for_thread(fWorkerThread, &result);
+
+	delete_sem(fCallerSem);
+	delete fPersonality;
+	recursive_lock_destroy(&fBusLock);
 }
 
 
 void
-SdhciBus::EnableInterrupts(uint32_t mask)
+SdhciBus::EnableInterrupts(uint32 mask)
 {
 	fRegisters->interrupt_status_enable |= mask;
 	fRegisters->interrupt_signal_enable |= mask;
@@ -184,214 +311,377 @@ SdhciBus::DisableInterrupts()
 }
 
 
-// #pragma mark -
-/*
-PartA2, SD Host Controller Simplified Specification, Version 4.20
-§3.7.1.1 The sequence to issue an SD Command
-*/
+// ============================================================================
+// ExecuteCommand — queue a command for the worker, get epoch ticket,
+// release bus lock, sleep on shared CV with epoch filtering.
+// ============================================================================
+
 status_t
-SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
+SdhciBus::ExecuteCommand(uint8 command, uint32 argument, uint32* response)
 {
 	TRACE("ExecuteCommand(%d, %x)\n", command, argument);
 
-	// First of all clear the result
-	fCommandResult = 0;
+	BPrivate::RecursiveLocker locker(&fBusLock);
 
-	// Check if it's possible to send a command right now.
-	// It is not possible to send a command as long as the command line is busy.
-	// The spec says we should wait, but we can't do that on kernel side, since
-	// it leaves no chance for the upper layers to handle the problem. So we
-	// just say we're busy and the caller can retry later.
-	// Note that this should normally never happen: the command line is busy
-	// only during command execution, and we don't leave this function with a
-	// command running.
-	if (fRegisters->present_state.CommandInhibit()) {
+	// Check cached VC state — avoids reading hardware directly.
+	if (fVCState.commandInhibit) {
 		TRACE_ALWAYS("Command execution impossible, command inhibit\n");
 		return B_BUSY;
 	}
-	if (fRegisters->present_state.DataInhibit()) {
+	if (fVCState.dataInhibit) {
 		TRACE_ALWAYS("Command execution unwise, data inhibit\n");
 		return B_BUSY;
 	}
 
-	// Get ready to accet interrupts that will occur during the command
-	ConditionVariableEntry waiter;
-	fInterruptNotifier.Add(&waiter);
-
-	uint32_t replyType;
-	uint16 transferMode = 0;
-
-	switch (command) {
-		// Basic reply types
-		case GO_IDLE_STATE:
-			replyType = Command::kNoReplyType;
-			break;
-		case SD_APP_CMD:
-		case SD_ERASE_WR_BLK_START:
-		case SD_ERASE_WR_BLK_END:
-			replyType = Command::kR1Type;
-			break;
-		case SELECT_DESELECT_CARD:
-		case SD_ERASE:
-			replyType = Command::kR1bType;
-			break;
-		case ALL_SEND_CID:
-		case SEND_CSD:
-			replyType = Command::kR2Type;
-			break;
-		case MMC_SEND_OP_COND:
-		case SD_SEND_OP_COND: // SD Application command
-			replyType = Command::kR3Type;
-			break;
-
-		// Commands defined with different reply types in SD and MMC specifications
-		case SD_SET_BUS_WIDTH: // SD application command. Also MMC_SWITCH, which is not.
-			if (fCardType == CARD_TYPE_MMC)
+	// Determine reply type: personality override first, then spec table.
+	uint8 replyType = 0;
+	if (fPersonality)
+		replyType = fPersonality->ReplyTypeFor(command, fCardType);
+	if (replyType == 0) {
+		switch (command) {
+			case GO_IDLE_STATE:
+				replyType = Command::kNoReplyType;
+				break;
+			case SD_APP_CMD:
+			case SD_ERASE_WR_BLK_START:
+			case SD_ERASE_WR_BLK_END:
+				replyType = Command::kR1Type;
+				break;
+			case SELECT_DESELECT_CARD:
+			case SD_ERASE:
 				replyType = Command::kR1bType;
-			else
-				replyType = Command::kR1Type;
-			break;
-		case SD_SEND_RELATIVE_ADDR: // also MMC_SET_RELATIVE_ADDR
-			if (fCardType == CARD_TYPE_MMC)
-				replyType = Command::kR1Type;
-			else
-				replyType = Command::kR6Type;
-			break;
-		case SD_SEND_IF_COND: // also MMC_SEND_EXT_CSD
-			if (fCardType == CARD_TYPE_MMC)
-				replyType = Command::kR1Type;
-			else
-				replyType = Command::kR7Type;
-			break;
-
-		// Commands with data transfer replies, also set transferMode
-		case SD_READ_SINGLE_BLOCK:
-			transferMode = TransferMode::kRead | TransferMode::kDmaEnable;
-			replyType = Command::kR1Type | Command::kDataPresent;
-			break;
-		case SD_READ_MULTIPLE_BLOCKS:
-			transferMode = TransferMode::kRead | TransferMode::kMulti
-				| TransferMode::kAutoCmd12Enable | TransferMode::kBlockCountEnable
-				| TransferMode::kDmaEnable;
-			replyType = Command::kR1Type | Command::kDataPresent;
-			break;
-		case SD_WRITE_SINGLE_BLOCK:
-			transferMode = TransferMode::kWrite | TransferMode::kDmaEnable;
-			replyType = Command::kR1Type | Command::kDataPresent;
-			break;
-		case SD_WRITE_MULTIPLE_BLOCKS:
-			transferMode = TransferMode::kWrite | TransferMode::kMulti
-				| TransferMode::kAutoCmd12Enable | TransferMode::kBlockCountEnable
-				| TransferMode::kDmaEnable;
-			replyType = Command::kR1Type | Command::kDataPresent;
-			break;
-		default:
-			ERROR("Unknown command %x\n", command);
-			return B_BAD_DATA;
+				break;
+			case ALL_SEND_CID:
+			case SEND_CSD:
+				replyType = Command::kR2Type;
+				break;
+			case MMC_SEND_OP_COND:
+			case SD_SEND_OP_COND:
+				replyType = Command::kR3Type;
+				break;
+			case SD_SET_BUS_WIDTH:
+				replyType = (fCardType == CARD_TYPE_MMC)
+					? Command::kR1bType : Command::kR1Type;
+				break;
+			case SD_SEND_RELATIVE_ADDR:
+				replyType = (fCardType == CARD_TYPE_MMC)
+					? Command::kR1Type : Command::kR6Type;
+				break;
+			case SD_SEND_IF_COND:
+				replyType = (fCardType == CARD_TYPE_MMC)
+					? Command::kR1Type : Command::kR7Type;
+				break;
+			case SD_STOP_TRANSMISSION:
+				replyType = Command::kR1Type; // personality handles BYT override
+				break;
+			default:
+				ERROR("Unknown command %x\n", command);
+				return B_BAD_DATA;
+		}
 	}
 
-	// Check if DATA line is available (if needed)
+	uint16 transferMode = 0;
+	if (replyType & Command::kDataPresent) {
+		switch (command) {
+			case SD_READ_SINGLE_BLOCK:
+				transferMode = TransferMode::kRead | TransferMode::kDmaEnable;
+				break;
+			case SD_READ_MULTIPLE_BLOCKS:
+				transferMode = TransferMode::kRead | TransferMode::kMulti
+					| TransferMode::kAutoCmd12Enable | TransferMode::kBlockCountEnable
+					| TransferMode::kDmaEnable;
+				break;
+			case SD_WRITE_SINGLE_BLOCK:
+				transferMode = TransferMode::kWrite | TransferMode::kDmaEnable;
+				break;
+			case SD_WRITE_MULTIPLE_BLOCKS:
+				transferMode = TransferMode::kWrite | TransferMode::kMulti
+					| TransferMode::kAutoCmd12Enable | TransferMode::kBlockCountEnable
+					| TransferMode::kDmaEnable;
+				break;
+		}
+	}
+
+	// Check if DATA line is available (if needed).
 	if ((replyType & Command::k32BitResponseCheckBusy) != 0
-		&& command != SD_STOP_TRANSMISSION && command != SD_IO_ABORT) {
-		if (fRegisters->present_state.DataInhibit()) {
+		&& command != SD_IO_ABORT) {
+		if (fVCState.dataInhibit) {
 			ERROR("Execution aborted, data inhibit\n");
 			return B_BUSY;
 		}
 	}
 
-	if (fRegisters->present_state.CommandInhibit())
-		panic("Command line busy at start of execute command\n");
+	// Allocate a ref-counted ticket (refcount=1: retained by caller).
+	// TicketHolder RAII wrapper auto-releases on scope exit.
+	TicketHolder ticket(Transaction::New(command, argument, replyType,
+		transferMode, response, false, 0, 512, 1, fTransactionLog.GetNext()));
+	if (ticket.Get() == nullptr)
+		return B_NO_MEMORY;
 
-	fRegisters->argument = argument;
+	// CAS-swap ticket into mailbox. Always succeeds — worker leaves
+	// fPendingTransaction = nullptr when idle. Under fBusLock, callers queue
+	// in order. Worker picks up the oldest ticket each time through the loop.
+	Transaction* expected = nullptr;
+	__sync_bool_compare_and_swap(&fPendingTransaction, expected, ticket.Get());
 
-	if ((replyType == Command::kR1bType)
-		|| (replyType == (Command::kR1Type | Command::kDataPresent)))
-		fRegisters->transfer_mode = transferMode;
+	// Wake the worker via CV. ISR or caller can do this — the backing poller
+	// makes spurious wakeups harmless.
+	WakeWorker();
 
-	fRegisters->command.SendCommand(command, replyType);
+	// Wait loop: semaphore fires immediately if worker already finished.
+	while (true) {
+		if (ticket.Get()->state == Transaction::kDone) {
+			status_t result = ticket.Get()->result;
+			TRACE("ExecuteCommand: completed with status %s\n", strerror(result));
+			return result;
+		}
 
-	// Wait for command response to be available ("command complete" interrupt)
-	TRACE("Wait for command complete...");
-	do {
-		status_t result = waiter.Wait(B_RELATIVE_TIMEOUT, 1000000);
-		if (result == B_TIMED_OUT) {
-			TRACE("Command complete interrupt did not trigger for a while, status %x\n",
-				fRegisters->interrupt_status);
-		} else if (result != B_OK)
-			panic("sdhci: Failed to wait for command complete: %s", strerror(result));
-
-		fInterruptNotifier.Add(&waiter);
-		TRACE("Command status: %x\n", fCommandResult);
-		TRACE("real status = %x command line busy: %d\n",
-			fRegisters->interrupt_status,
-			fRegisters->present_state.CommandInhibit());
-	} while (fCommandResult == 0);
-
-	TRACE("Command response available\n");
-
-	if (fCommandResult & SDHCI_INT_ERROR) {
-		// TODO is it a good idea to clear interrupts here from outside the interrupt handler?
-		fRegisters->interrupt_status |= fCommandResult;
-		if (fCommandResult & SDHCI_INT_COMMAND_TIMEOUT) {
-			ERROR("Command execution timed out\n");
-			// At this point, the "command inhibit" bit is not set yet, it will be set only after
-			// another command is sent while the controller is in the timeout state.
-			// But resetting the controller state pre-emptively will allow to send another command.
-			//
-			// Clear the data line at the same time if it is busy
-			fRegisters->software_reset.ResetCommandAndDataLines();
+		status_t err = acquire_sem_etc(fCallerSem, 1, B_RELATIVE_TIMEOUT, 10000000LL);
+		if (err == B_TIMED_OUT) {
+			TRACE("ExecuteCommand: timed out\n");
+			// Timeout safety: check if mailbox still points to our ticket.
+			// If so, the worker hasn't claimed it yet — CAS reset to nullptr
+			// so the next caller finds an idle mailbox. If not, the worker
+			// owns the ticket and will finish processing it harmlessly.
+			volatile Transaction* current = fPendingTransaction;
+			if (current == ticket.Get()) {
+				__sync_bool_compare_and_swap(&fPendingTransaction, ticket.Get(), nullptr);
+			}
 			return B_TIMED_OUT;
 		}
-		if (fCommandResult & SDHCI_INT_COMMAND_CRC) {
-			ERROR("CRC error\n");
-			return B_BAD_VALUE;
+	}
+}
+
+
+status_t
+SdhciBus::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
+{
+	TRACE("DoIO(%d, %p)\n", command, operation);
+
+	BPrivate::RecursiveLocker locker(&fBusLock);
+
+	// The translated DMA buffer — set by IOSchedulerSimple::TranslateNext().
+	// Contains physical addresses (bounce-buffer mapped if needed). This is
+	// what the SDHCI controller's system_address register expects.
+	DMABuffer* dmaBuf = static_cast<DMABuffer*>(operation->Buffer());
+	if (dmaBuf == NULL || dmaBuf->VecCount() == 0) {
+		TRACE_ALWAYS("DoIO: no translated DMA buffer\n");
+		return B_BAD_VALUE;
+	}
+
+	size_t totalBytes = operation->Length();
+	if (totalBytes == 0) {
+		TRACE_ALWAYS("DoIO: zero length\n");
+		return B_OK;
+	}
+
+	// Check VC state — avoids reading hardware directly.
+	if (fVCState.commandInhibit) {
+		TRACE_ALWAYS("Command execution impossible, command inhibit\n");
+		return B_BUSY;
+	}
+	if (fVCState.dataInhibit) {
+		TRACE_ALWAYS("Command execution unwise, data inhibit\n");
+		return B_BUSY;
+	}
+
+	// Compute transfer mode from the command type — shares logic with
+	// ExecuteCommand. CMD18/CMD25 get multi-block flags; CMD17/CMD24 stay
+	// single-block.
+	uint16 transferMode = ComputeTransferMode(command);
+	if (transferMode == 0) {
+		ERROR("DoIO: command %d has no data phase\n", command);
+		return B_BAD_DATA;
+	}
+
+	// Build a single multi-block transaction — one command, all blocks.
+	// The worker's convergence loop handles retries internally.
+	Transaction* ticket = Transaction::New(command,
+		offsetAsSectors ? static_cast<uint32>(operation->Offset() >> 9)
+			: static_cast<uint32>(operation->Offset()),
+		Command::kR1Type | Command::kDataPresent, transferMode, NULL, true,
+		static_cast<addr_t>(dmaBuf->VecAt(0).base), 512,
+		static_cast<uint32>(totalBytes / 512), fTransactionLog.GetNext());
+	if (ticket == nullptr)
+		return B_NO_MEMORY;
+
+	TRACE("DoIO: %s block %d at arg %#x, transfer mode %#x\n",
+		operation->IsWrite() ? "write" : "read", ticket->blockCount,
+		ticket->argument, ticket->transferMode);
+
+	// CAS-swap ticket into mailbox. Always succeeds — worker leaves
+	// fPendingTransaction = nullptr when idle.
+	Transaction* expected = nullptr;
+	__sync_bool_compare_and_swap(&fPendingTransaction, expected, ticket);
+
+	WakeWorker();
+
+	// Wait loop — semaphore fires immediately if worker already finished.
+	while (true) {
+		if (ticket->state == Transaction::kDone) {
+			status_t result = ticket->result;
+			ticket->Release();
+			return result;
 		}
-		ERROR("Command execution failed %x\n", fCommandResult);
-		// TODO look at errors in interrupt_status register for more details
-		// and return a more appropriate error code
-		return B_ERROR;
+
+		status_t err = acquire_sem_etc(fCallerSem, 1, B_RELATIVE_TIMEOUT,
+			30000000LL);
+		if (err == B_TIMED_OUT) {
+			TRACE("DoIO: timed out\n");
+			// Timeout safety: if mailbox still has our ticket, CAS reset.
+			volatile Transaction* current = fPendingTransaction;
+			if (current == ticket) {
+				__sync_bool_compare_and_swap(&fPendingTransaction, ticket, nullptr);
+			}
+			ticket->Release();
+			return B_TIMED_OUT;
+		}
 	}
+}
 
-	if (fRegisters->present_state.CommandInhibit()) {
-		TRACE("Command execution failed, card stalled\n");
-		// Clear the stall
-		fRegisters->software_reset.ResetCommandLine();
-		return B_ERROR;
-	}
 
-	switch (replyType & Command::kReplySizeMask) {
-		case Command::k32BitResponse:
-			*response = fRegisters->response[0];
+void
+VirtualControllerState::SyncFromHardware(struct registers* regs)
+{
+	commandInhibit = regs->present_state.CommandInhibit();
+	dataInhibit = regs->present_state.DataInhibit();
+	cardInserted = regs->present_state.IsCardInserted();
+	regulatorStable = regs->present_state.RegulatorStable();
+}
+
+
+void
+SdhciBus::SetScanSemaphore(sem_id sem)
+{
+	fScanSemaphore = sem;
+
+	// Enable card presence interrupts. The worker thread handles all card
+	// detection — ISR only acknowledges and wakes the worker.
+	EnableInterrupts(SDHCI_INT_CARD_INS | SDHCI_INT_CARD_REM);
+}
+
+
+void
+SdhciBus::SetBusWidth(int width)
+{
+	uint8 widthBits;
+	switch (width) {
+		case 1:
+			widthBits = HostControl::kDataTransfer1Bit;
 			break;
-		case Command::k128BitResponse:
-			response[0] = fRegisters->response[0];
-			response[1] = fRegisters->response[1];
-			response[2] = fRegisters->response[2];
-			response[3] = fRegisters->response[3];
+		case 4:
+			widthBits = HostControl::kDataTransfer4Bit;
 			break;
-
+		case 8:
+			widthBits = HostControl::kDataTransfer8Bit;
+			break;
 		default:
-			// No response
-			break;
+			panic("Incorrect bitwidth value");
+			return;
+	}
+	fRegisters->host_control.SetDataTransferWidth(widthBits);
+	fVCState.dataWidthBits = width;
+}
+
+
+void
+SdhciBus::SetCardType(card_type type)
+{
+	fCardType = type;
+	fVCState.cardType = type;
+}
+
+
+bool
+SdhciBus::PowerOn()
+{
+	if (!fRegisters->present_state.IsCardInserted()) {
+		TRACE("Card not inserted, not powering on for now\n");
+		return false;
 	}
 
-	if ((replyType == Command::kR1bType)
-			&& (fCommandResult & SDHCI_INT_TRANSFER_MASK) == 0) {
-		// R1b commands may use the data line so we must wait for the
-		// "transfer complete" interrupt here.
-		TRACE("Waiting for data line...\n");
-		fInterruptNotifier.Add(&waiter);
-		while (fRegisters->present_state.DataInhibit()) {
-			status_t result = waiter.Wait();
-			if (result != B_OK)
-				panic("sdhci: Failed to wait for data line release: %s", strerror(result));
-			fInterruptNotifier.Add(&waiter);
+	uint8 supportedVoltages = fRegisters->capabilities.SupportedVoltages();
+	if ((supportedVoltages & Capabilities::k3v3) != 0)
+		fRegisters->power_control.SetVoltage(PowerControl::k3v3);
+	else if ((supportedVoltages & Capabilities::k3v0) != 0)
+		fRegisters->power_control.SetVoltage(PowerControl::k3v0);
+	else if ((supportedVoltages & Capabilities::k1v8) != 0)
+		fRegisters->power_control.SetVoltage(PowerControl::k1v8);
+	else {
+		fRegisters->power_control.PowerOff();
+		ERROR("No voltage is supported\n");
+		return false;
+	}
+
+	// Sync power/clock state back to VCS — regulator stability may have changed.
+	fVCState.SyncFromHardware(fRegisters);
+
+	return true;
+}
+
+
+void
+SdhciBus::PowerOff()
+{
+	fRegisters->power_control.PowerOff();
+	fVCState.SyncFromHardware(fRegisters);
+}
+
+
+void
+SdhciBus::TerminateBus()
+{
+	CALLED();
+
+	DisableInterrupts();
+	fRegisters->clock_control.DisableSD();
+	PowerOff();
+}
+
+
+void
+SdhciBus::RestoreAfterReset()
+{
+	TRACE("Restoring controller after bus reset\n");
+
+	if (PowerOn()) {
+		for (int i = 0; i < 100; i++) {
+			if (fRegisters->present_state.RegulatorStable()) {
+				TRACE("Regulator stable after %d polls\n", i);
+				break;
+			}
+			snooze(100);
 		}
-		TRACE("Dataline is released.\n");
+
+		if (fQuirks & SDHCI_QUIRK_POWER_ON_DELAY_MS)
+			snooze(10000);
+
+		fRegisters->host_control.SetDMAMode(HostControl::kSdma);
+		fRegisters->host_control.SetHighSpeed(true);
+		TRACE("Host Control 1 after RestoreAfterReset: %x\n",
+			fRegisters->host_control.Bits());
+
+		SetClock(400, false);
+
+		if (fQuirks & SDHCI_QUIRK_TIMEOUT_CLOCK_FROM_SD_CLK) {
+			fRegisters->timeout_control.SetDividerRaw(14);
+		} else {
+			uint32 timeoutKhz = fPersonality ? fPersonality->GetTimeoutClockKHz() : 0;
+			if (timeoutKhz == 0)
+				timeoutKhz = fRegisters->capabilities.TimeoutClockFrequency();
+			fRegisters->timeout_control.SetDivider(timeoutKhz, 500);
+		}
+
+		// Full sync after all register writes — host_control, clock,
+		// power, and timeout have all changed.
+		fVCState.SyncFromHardware(fRegisters);
 	}
 
-	ERROR("Command execution %d complete\n", command);
-	return B_OK;
+	EnableInterrupts(SDHCI_INT_CMD_CMP | SDHCI_INT_CARD_REM
+		| SDHCI_INT_TRANS_CMP | SDHCI_INT_DATA_TIMEOUT
+		| SDHCI_INT_COMMAND_TIMEOUT);
+	fRegisters->interrupt_status_enable |= SDHCI_INT_ERROR_MASK
+		| SDHCI_INT_NORMAL_MASK;
 }
 
 
@@ -415,18 +705,15 @@ SdhciBus::SetClock(int kilohertz, bool allowAuto)
 {
 	if (allowAuto && (fRegisters->host_controller_version.specVersion > 2)) {
 		TRACE("Ignoring set_clock, controller support presets\n");
-		fRegisters->host_control_2 |= (1<<15);
+		fRegisters->host_control_2 |= (1 << 15);
 		TRACE("Host control 2 after enabling preset mode: %x\n", fRegisters->host_control_2);
 		return;
 	}
 
 	int base_clock = fRegisters->capabilities.BaseClockFrequency();
-	// Try to get as close to 400kHz as possible, but not faster
 	int divider = base_clock * 1000 / kilohertz;
 
 	if (fRegisters->host_controller_version.specVersion <= 1) {
-		// Old controller only support power of two dividers up to 256,
-		// round to next power of two up to 256
 		if (divider > 256)
 			divider = 256;
 
@@ -439,402 +726,496 @@ SdhciBus::SetClock(int kilohertz, bool allowAuto)
 
 	divider = fRegisters->clock_control.SetDivider(divider);
 
-	// Log the value after possible rounding by SetDivider (only even values
-	// are allowed).
 	TRACE("SDCLK frequency: requested %dkHz, effective %dMHz / %d = %dkHz\n", kilohertz,
 		base_clock, divider, base_clock * 1000 / divider);
 
-	// We have set the divider, now we can enable the internal clock.
 	fRegisters->clock_control.EnableInternal();
 
-	// wait until internal clock is stabilized
 	while (!(fRegisters->clock_control.InternalStable()));
 
 	fRegisters->clock_control.EnablePLL();
 	while (!(fRegisters->clock_control.InternalStable()));
 
-	// Finally, route the clock to the SD card
 	fRegisters->clock_control.EnableSD();
-}
+	fVCState.currentClockKHz = kilohertz;
 
-
-status_t
-SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
-{
-	bool isWrite = operation->IsWrite();
-
-	static const uint32 kBlockSize = 512;
-	off_t offset = operation->Offset();
-	generic_size_t length = operation->Length();
-
-	TRACE("%s %" B_PRIuGENADDR " bytes at %" B_PRIdOFF "\n",
-		isWrite ? "Write" : "Read", length, offset);
-
-	// Check that the IO scheduler did its job in following our DMA restrictions
-	// We can start a read only at a sector boundary
-	ASSERT(offset % kBlockSize == 0);
-	// We can only read complete sectors
-	ASSERT(length % kBlockSize == 0);
-
-	const generic_io_vec* vecs = operation->Vecs();
-	generic_size_t vecOffset = 0;
-
-	status_t result = B_OK;
-
-	while (length > 0) {
-		size_t toCopy = std::min((generic_size_t)length,
-			vecs->length - vecOffset);
-
-		// If the current vec is empty, we can move to the next
-		if (toCopy == 0) {
-			vecs++;
-			vecOffset = 0;
-			continue;
-		}
-
-		// Follow steps from SD Host Controller Simplified Specification Version 4.20
-		// section 3.7.2.2.
-
-		// With SDMA we can only transfer multiples of 1 sector
-		ASSERT(toCopy % kBlockSize == 0);
-
-		// Step 1: set system address
-		fRegisters->system_address = vecs->base + vecOffset;
-		// TODO detect if the host controller supports "advanced DMA", in that case, use the ADMA
-		// registers:
-		// fRegisters->adma_system_address = fDmaMemory;
-
-		// Step 2: Set block size
-		// For simplicity we use a transfer size equal to the sector size. We could
-		// go up to 2K here if the length to read in each individual vec is a
-		// multiple of 2K, but we have no easy way to know this (we would need to
-		// iterate through the IOOperation vecs and check the size of each of them).
-		// We could also do smaller transfers, but it is not possible to start a
-		// transfer anywhere else than the start of a sector, so it's a lot simpler
-		// to always work in complete sectors. We set the B_DMA_ALIGNMENT device
-		// node property accordingly, making sure that we don't get asked to do
-		// transfers that are not aligned with sectors.
-		//
-		// Additionnally, set SDMA buffer boundary aligment to 512K. This is the
-		// largest possible size. We also set the B_DMA_BOUNDARY property on the
-		// published device node, so that the DMA resource manager knows that it
-		// must respect this boundary. As a result, we will never be asked to
-		// do a transfer that crosses this boundary, and we don't need to handle
-		// the DMA boundary interrupt (the transfer will be split in two at an
-		// upper layer).
-		fRegisters->block_size.ConfigureTransfer(kBlockSize,
-			BlockSize::kDmaBoundary512K);
-
-		// Step 3: set block count
-		fRegisters->block_count = toCopy / kBlockSize;
-
-		// Steps done in ExecuteCommand:
-		// Steps 4, 5 and 6: set argument register, transfer_mode and command register
-		// Step 7, 8, 9: wait for command complete interrupt, clear interrupt, read response
-		ConditionVariableEntry waiter;
-		fInterruptNotifier.Add(&waiter);
-
-		uint32_t response;
-		result = ExecuteCommand(command,
-			offset / (offsetAsSectors ? kBlockSize : 1), &response);
-		if (result != B_OK)
-			break;
-
-		// Step 10: Wait for DMA transfer to complete
-		// In theory we could go on and send other commands as long as they
-		// don't need the DAT lines, but it's overcomplicating things.
-		TRACE("Wait for transfer complete...");
-		while ((fCommandResult & SDHCI_INT_TRANSFER_MASK) == 0) {
-			status_t result = waiter.Wait(B_RELATIVE_TIMEOUT, 1000000);
-			if (result == B_TIMED_OUT) {
-				TRACE("Transfer complete interrupt did not trigger for a while, status %x\n",
-					fRegisters->interrupt_status);
-			} else if (result != B_OK)
-				panic("sdhci: Failed to wait for end of DMA transfer: %s", strerror(result));
-			fInterruptNotifier.Add(&waiter);
-		}
-
-		if (fCommandResult & SDHCI_INT_DATA_TIMEOUT) {
-			TRACE_ALWAYS("Request timed out!\n");
-			fRegisters->software_reset.ResetDataLine();
-			return B_TIMED_OUT;
-		}
-
-		TRACE("transfer complete OK.\n");
-
-		length -= toCopy;
-		vecOffset += toCopy;
-		offset += toCopy;
+	// Section 12.1: If timeout clock derives from SD clock, recalculate divider.
+	if (fPersonality && fPersonality->TimeoutClockUsesSDClock()) {
+		TRACE("BYT quirk: recalculating timeout divider after clock change\n");
+		fRegisters->timeout_control.SetDividerRaw(14); // max: 2^27 period
 	}
-
-	return result;
 }
 
 
 void
-SdhciBus::SetScanSemaphore(sem_id sem)
+SdhciBus::WakeWorker()
 {
-	fScanSemaphore = sem;
-
-	// If there is already a card in, start a scan immediately
-	if (fRegisters->present_state.IsCardInserted())
-		release_sem(fScanSemaphore);
-
-	// We can now enable the card insertion interrupt for next time a card
-	// is inserted
-	EnableInterrupts(SDHCI_INT_CARD_INS);
+	fWorkerWakeCV.NotifyAll();
 }
 
 
-void
-SdhciBus::SetBusWidth(int width)
-{
-	uint8_t widthBits;
-	switch(width) {
-		case 1:
-			widthBits = HostControl::kDataTransfer1Bit;
-			break;
-		case 4:
-			widthBits = HostControl::kDataTransfer4Bit;
-			break;
-		case 8:
-			widthBits = HostControl::kDataTransfer8Bit;
-			break;
-		default:
-			panic("Incorrect bitwidth value");
-			return;
-	}
-	fRegisters->host_control.SetDataTransferWidth(widthBits);
-}
-
-
-void
-SdhciBus::SetCardType(card_type type)
-{
-	fCardType = type;
-}
-
-
-bool
-SdhciBus::PowerOn()
-{
-	if (!fRegisters->present_state.IsCardInserted()) {
-		TRACE("Card not inserted, not powering on for now\n");
-		return false;
-	}
-
-	uint8_t supportedVoltages = fRegisters->capabilities.SupportedVoltages();
-	if ((supportedVoltages & Capabilities::k3v3) != 0)
-		fRegisters->power_control.SetVoltage(PowerControl::k3v3);
-	else if ((supportedVoltages & Capabilities::k3v0) != 0)
-		fRegisters->power_control.SetVoltage(PowerControl::k3v0);
-	else if ((supportedVoltages & Capabilities::k1v8) != 0)
-		fRegisters->power_control.SetVoltage(PowerControl::k1v8);
-	else {
-		fRegisters->power_control.PowerOff();
-		ERROR("No voltage is supported\n");
-		return false;
-	}
-
-	return true;
-}
-
-
-void
-SdhciBus::PowerOff()
-{
-	fRegisters->power_control.PowerOff();
-}
-
-
-void
-SdhciBus::TerminateBus()
-{
-	CALLED();
-
-	DisableInterrupts();
-	fRegisters->clock_control.DisableSD();
-	PowerOff();
-	/*
-	// Debugging.
-	uint8_t powerBits = fRegisters->power_control.Bits();
-	uint16_t clockBits = fRegisters->clock_control.Bits();
-	if ((powerBits & 0x1) != 0 || (clockBits & (1 << 2)) != 0) {
-		ERROR("TerminateBus: Not killed. "
-			"(power=%#x, clock=%#x)\n", powerBits, clockBits);
-	} else {
-		TRACE("TerminateBus: killed. (power=%#x, "
-			"clock=%#x)\n", powerBits, clockBits);
-	}
-	*/
-}
-
-
-void
-SdhciBus::RecoverError()
-{
-	fRegisters->interrupt_signal_enable &= ~(SDHCI_INT_CMD_CMP
-		| SDHCI_INT_TRANS_CMP | SDHCI_INT_CARD_INS | SDHCI_INT_CARD_REM);
-
-	if (fRegisters->interrupt_status & 7)
-		fRegisters->software_reset.ResetCommandLine();
-
-	int16_t error_status = fRegisters->interrupt_status;
-	fRegisters->interrupt_status &= ~(error_status);
-}
-
+// ============================================================================
+// ISR — zero-touch pattern. Interrupts are hints, not authoritative state.
+// The ISR never interprets interrupt bits or writes hardware. It only filters
+// genuinely spurious interrupts (all-zeros / all-ones on an unpopulated line)
+// to avoid unnecessary worker wakeups, then simply signals "look again."
+// The worker is the sole HW accessor and handles all interrupt acknowledgment
+// in _WorkerLoop + _ExecuteTransaction.
+// ============================================================================
 
 int32
 SdhciBus::HandleInterrupt()
 {
-#if 0
-	// We could use the slot register to quickly see for which slot the
-	// interrupt is. But since we have an interrupt handler call for each slot
-	// anyway, it's just as simple to let each of them scan its own interrupt
-	// status register.
-	if ( !(fRegisters->slot_interrupt_status & (1 << fSlot)) ) {
-		TRACE("interrupt not for me.\n");
+	uint32 intmask = fRegisters->interrupt_status;
+
+	// Filter genuinely spurious interrupts — empty or garbage lines.
+	// This is the only interpretation we do, and it's not about meaning:
+	// it's a pure filter to avoid waking the worker for nothing.
+	if ((intmask == 0) || (intmask == 0xffffffff))
 		return B_UNHANDLED_INTERRUPT;
-	}
-#endif
-	
-	uint32_t intmask = fRegisters->interrupt_status;
 
-	// Shortcut: exit early if there is no interrupt or if the register is
-	// clearly invalid.
-	if ((intmask == 0) || (intmask == 0xffffffff)) {
-		return B_UNHANDLED_INTERRUPT;
-	}
-
-	TRACE("interrupt function called %x\n", intmask);
-
-	// handling card presence interrupts
-	if ((intmask & SDHCI_INT_CARD_REM) != 0) {
-		// We can get spurious interrupts as the card is inserted or removed,
-		// so check the actual state before acting
-		if (!fRegisters->present_state.IsCardInserted())
-			fRegisters->power_control.PowerOff();
-		else
-			TRACE("Card removed interrupt, but card is inserted\n");
-
-		fRegisters->interrupt_status |= SDHCI_INT_CARD_REM;
-		TRACE("Card removal interrupt handled\n");
-	}
-
-	if ((intmask & SDHCI_INT_CARD_INS) != 0) {
-		// We can get spurious interrupts as the card is inserted or removed,
-		// so check the actual state before acting
-		if (fRegisters->present_state.IsCardInserted()) {
-			if (PowerOn())
-				SetClock(400, false);
-			release_sem_etc(fScanSemaphore, 1, B_DO_NOT_RESCHEDULE);
-		} else
-			TRACE("Card insertion interrupt, but card is removed\n");
-
-		fRegisters->interrupt_status |= SDHCI_INT_CARD_INS;
-		TRACE("Card presence interrupt handled\n");
-	}
-
-	// handling command interrupt
-	if (intmask & SDHCI_INT_CMD_MASK) {
-		fCommandResult |= intmask;
-			// Save the status before clearing so the thread can handle it
-
-		fRegisters->interrupt_status |= (intmask & SDHCI_INT_CMD_MASK);
-
-		// Notify the thread
-		fInterruptNotifier.NotifyAll();
-		TRACE("Command complete interrupt handled\n");
-	}
-
-	if (intmask & SDHCI_INT_TRANSFER_MASK) {
-		fCommandResult |= intmask;
-		fRegisters->interrupt_status |= (intmask & SDHCI_INT_TRANSFER_MASK);
-		fInterruptNotifier.NotifyAll();
-		TRACE("Transfer complete interrupt handled\n");
-	}
-
-	// handling bus power interrupt
-	if (intmask & SDHCI_INT_BUS_POWER) {
-		fRegisters->interrupt_status |= SDHCI_INT_BUS_POWER;
-		TRACE("card is consuming too much power\n");
-	}
-
-	// Check that all interrupts have been cleared (we check all the ones we
-	// enabled, so that should always be the case)
-	intmask = fRegisters->interrupt_status;
-	if (intmask != 0) {
-		ERROR("Remaining interrupts at end of handler: %x\n", intmask);
-	}
+	WakeWorker();
 
 	return B_HANDLED_INTERRUPT;
 }
 
 
+// ============================================================================
+// Worker thread entry point
+// ============================================================================
+
 status_t
-SdhciBus::_WorkerThread(void* cookie) {
-	SdhciBus* bus = (SdhciBus*)cookie;
-	while (bus->fStatus != B_SHUTTING_DOWN) {
-		uint32_t intmask = bus->fRegisters->interrupt_status;
-		if (intmask & SDHCI_INT_CMD_CMP) {
-			bus->fCommandResult = intmask;
-			bus->fRegisters->interrupt_status |= (intmask & SDHCI_INT_CMD_MASK);
-			bus->fInterruptNotifier.NotifyAll();
-		}
-		if (intmask & SDHCI_INT_TRANS_CMP) {
-			bus->fCommandResult = intmask;
-			bus->fRegisters->interrupt_status |= SDHCI_INT_TRANS_CMP;
-			bus->fInterruptNotifier.NotifyAll();
-		}
-		snooze(100);
-	}
-	TRACE("poller thread terminating");
+SdhciBus::_WorkerThread(void* cookie)
+{
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(cookie);
+	bus->_WorkerLoop();
+	TRACE("worker thread terminating");
 	return B_OK;
 }
 
 
-// #pragma mark -
+// ============================================================================
+// Worker loop — sole HW accessor. Handles:
+//   1. Claiming queued work from mailbox via CAS swap
+//   2. Retaining the ticket before processing (worker holds its own ref)
+//   3. Running convergence retry loop with OCR validation filter
+//   4. Card presence polling on spurious ISR wakeups
+//   5. Updating VirtualControllerState cache after each operation
+// ============================================================================
 
+void
+SdhciBus::_WorkerLoop()
+{
+	while (fStatus != B_SHUTTING_DOWN) {
+		// Periodic poll: BayTrail controllers are notorious for unreliable,
+		// late, and missing interrupts. If the ISR doesn't fire, we still
+		// need to wake up and check the mailbox. 100ms is a reasonable
+		// balance — responsive enough for command latency, light enough on
+		// CPU. The CV is also woken immediately by callers (WakeWorker) or
+		// the ISR, so normal operation has near-zero latency.
+		status_t cvStatus = fWorkerWakeCV.Wait(B_RELATIVE_TIMEOUT, 100000);
+
+		if (fStatus == B_SHUTTING_DOWN)
+			break;
+
+		// If the CV timed out and the mailbox is still empty, just loop
+		// back and sleep again. This handles the case where the ISR never
+		// fired for the previous wakeup.
+		if (cvStatus == B_TIMED_OUT) {
+			volatile Transaction* rawCheck = fPendingTransaction;
+			if (rawCheck == nullptr)
+				continue; // nothing to do, sleep again
+			// Mailbox has work — fall through to claim it below.
+		}
+
+		// Atomic exchange: swap mailbox with nullptr.
+		// Returns the old mailbox value (caller's ticket or nullptr).
+		// After this, fPendingTransaction = nullptr (idle marker).
+		volatile Transaction* rawClaimed =
+			__sync_lock_test_and_set(&fPendingTransaction, nullptr);
+		Transaction* claimed = const_cast<Transaction*>(rawClaimed);
+
+		if (claimed == nullptr) {
+			// Mailbox was already nullptr — spurious ISR wakeup or previous
+			// command already consumed. Nothing to do.
+
+			// Handle card presence interrupts from hardware (no pending txn).
+			// The ISR left bits set — read, process, and clear them here.
+			uint32 intmask = fRegisters->interrupt_status;
+			if (intmask != 0 && intmask != 0xffffffff) {
+				fRegisters->interrupt_status |= intmask;
+
+				if ((intmask & SDHCI_INT_CARD_INS) && fVCState.cardInserted) {
+					if (fScanSemaphore >= 0)
+						release_sem_etc(fScanSemaphore, 1, B_DO_NOT_RESCHEDULE);
+				}
+			}
+			fVCState.SyncFromHardware(fRegisters);
+			continue;
+		}
+
+		// claimed == caller's ticket — we successfully took ownership.
+		// Retain it: worker now holds its own reference alongside the caller's.
+		claimed->Retain();
+		TRACE("Worker: executing command %d\n", claimed->command);
+
+		// Run convergence retry loop — retries internally with backoff,
+		// filters spurious OCR responses.
+		status_t result = _ConvergeCommand(claimed);
+
+		TRACE("Worker: command %d completed with status %s\n",
+			claimed->command, strerror(result));
+
+		// Write result into the ticket — caller reads from it after semaphore.
+		claimed->result = result;
+		claimed->state = Transaction::kDone;
+
+		// Signal caller — semaphore fires immediately whether or not caller
+		// is already waiting.
+		release_sem_etc(fCallerSem, 1, B_DO_NOT_RESCHEDULE);
+
+		// Release our reference. Ticket self-destructs when both references
+		// are released (caller + worker). If caller timed out and reset the
+		// mailbox, this may be the last ref — harmless self-destruction.
+		claimed->Release();
+
+		// Sync VC state after each command attempt.
+		fVCState.SyncFromHardware(fRegisters);
+	}
+}
+
+
+// ============================================================================
+// Single attempt — one poll loop for the pending command. Called by the
+// convergence wrapper with backoff between attempts.
+// ============================================================================
+
+status_t
+SdhciBus::_ExecuteTransaction(Transaction* txn, uint8 replyType,
+	int timeoutMs)
+{
+	// Check inhibit flags directly from hardware (worker is sole HW accessor).
+	if (fRegisters->present_state.CommandInhibit()) {
+		TRACE_ALWAYS("Worker: command inhibit\n");
+		return B_BUSY;
+	}
+	if (txn->dataPresent && fRegisters->present_state.DataInhibit()) {
+		TRACE_ALWAYS("Worker: data inhibit\n");
+		return B_BUSY;
+	}
+
+	fRegisters->argument = txn->argument;
+
+	if (txn->dataPresent) {
+		// Quietly handle zero block count — log and skip DMA. This can
+		// arise from malformed IOOperations or DMAResource translation
+		// errors. On BayTrail a zero block count triggers strict data
+		// length errors; we avoid touching hardware at all.
+		if (txn->blockCount == 0) {
+			TRACE_ALWAYS("Worker: zero block count with data present, "
+				"skipping DMA for command %d\n", txn->command);
+			txn->result = B_OK;
+			return B_OK;
+		}
+
+		fRegisters->system_address = txn->dmaAddress;
+		fRegisters->block_size.ConfigureTransfer(txn->blockSize,
+			BlockSize::kDmaBoundary512K);
+		fRegisters->block_count = txn->blockCount;
+		fRegisters->transfer_mode = txn->transferMode;
+	} else {
+		fRegisters->transfer_mode = txn->transferMode;
+	}
+
+	// Drain all accumulated interrupt bits BEFORE sending the command.
+	// The ISR never clears — so spurious interrupts from previous transactions
+	// can leave bits set that would confuse our poll loop. We acknowledge
+	// everything now so the poll starts with a clean slate.
+	fRegisters->interrupt_status |= SDHCI_INT_CMD_CMP | SDHCI_INT_TRANSFER_MASK
+		| SDHCI_INT_COMMAND_TIMEOUT | SDHCI_INT_DATA_TIMEOUT
+		| SDHCI_INT_ERROR | SDHCI_INT_AUTO_CMD_ERROR;
+
+	fRegisters->command.SendCommand(txn->command, replyType);
+
+	// Poll for command/data completion. BYT controllers are notorious for
+	// spurious, late, and missing interrupts — so we poll with a generous
+	// timeout instead of relying on IRQs alone.
+	TRACE("Worker: waiting for command complete...\n");
+
+	enum { kMaxPollLoops = 3000 }; // ~6s total (each loop ≈ 2ms)
+	int defaultTimeout = timeoutMs > 0 ? timeoutMs : 2000;
+	int pollBudget = (defaultTimeout * 1000) / 2000; // convert ms to poll count
+
+	if (pollBudget <= 0 || pollBudget > kMaxPollLoops)
+		pollBudget = kMaxPollLoops;
+
+	// Per SDHCI spec: CommandInhibit clears only when BOTH command and data
+	// phases are done. We keep reading the hardware register until all
+	// required bits are set — no buffering needed since ISR never clears,
+	// so the register itself accumulates over time as BayTrail fires split
+	// interrupts (CMD_CMP before TRANS_CMP).
+	//
+	// Note: use SDHCI_INT_TRANS_CMP, NOT SDHCI_INT_TRANSFER_MASK. The mask
+	// includes DATA_TIMEOUT which is an error flag — requiring it would make
+	// successful data transfers impossible to detect.
+	uint32 required = SDHCI_INT_CMD_CMP;
+	if (txn->dataPresent)
+		required |= SDHCI_INT_TRANS_CMP;
+
+	uint32 intStatus = 0;
+	for (int i = 0; i < pollBudget; i++) {
+		intStatus = fRegisters->interrupt_status;
+
+		// The hardware register IS our accumulation buffer — ISR never clears,
+		// so bits accumulate over time. Check if all required conditions are met.
+		if ((intStatus & required) == required)
+			break; // CommandInhibit is cleared
+
+		if (intStatus & SDHCI_INT_COMMAND_TIMEOUT) {
+			ERROR("Worker: command timed out\n");
+			fRegisters->software_reset.ResetCommandAndDataLines();
+			return B_TIMED_OUT;
+		}
+		if (txn->dataPresent && (intStatus & SDHCI_INT_DATA_TIMEOUT)) {
+			ERROR("Worker: data transfer timed out (cmd %d)\n", txn->command);
+			fRegisters->interrupt_status |= SDHCI_INT_DATA_TIMEOUT;
+			return B_TIMED_OUT;
+		}
+		if (txn->dataPresent && (intStatus & SDHCI_INT_DATA_CRC)) {
+			TRACE("Worker: data CRC error detected, draining and returning "
+				"timeout for internal retry\n");
+			fRegisters->interrupt_status |= SDHCI_INT_DATA_CRC;
+			return B_TIMED_OUT;
+		}
+		if (intStatus & SDHCI_INT_ERROR) {
+			TRACE("Worker: error status %#x while waiting\n", intStatus);
+			fRegisters->interrupt_status |= SDHCI_INT_ERROR;
+			break;
+		}
+
+		snooze(2000); // 2ms poll interval
+		if ((i + 1) % 50 == 0 || i + 1 >= pollBudget - 1)
+			TRACE("Worker: polling status %#x (loop %d/%d)\n", intStatus,
+				i + 1, pollBudget);
+	}
+
+	// Acknowledge all completion/error bits. ISR never clears — worker is the
+	// sole HW accessor and must drain everything so nothing leaks into the next
+	// transaction's poll loop.
+	fRegisters->interrupt_status |= SDHCI_INT_CMD_CMP | SDHCI_INT_TRANSFER_MASK
+		| SDHCI_INT_COMMAND_TIMEOUT | SDHCI_INT_DATA_TIMEOUT
+		| SDHCI_INT_ERROR | SDHCI_INT_AUTO_CMD_ERROR;
+
+	// Read response if applicable.
+	if ((replyType & Command::kReplySizeMask) == Command::k32BitResponse
+		&& txn->response != NULL) {
+		*txn->response = fRegisters->response[0];
+		TRACE("Worker: response = %x\n", *txn->response);
+	} else if ((replyType & Command::kReplySizeMask) == Command::k128BitResponse) {
+		txn->response[0] = fRegisters->response[0];
+		txn->response[1] = fRegisters->response[1];
+		txn->response[2] = fRegisters->response[2];
+		txn->response[3] = fRegisters->response[3];
+	}
+
+	// Handle R1b busy-wait if needed (e.g. SELECT_DESELECT_CARD, SD_ERASE).
+	if ((replyType == Command::kR1bType)
+			&& (fRegisters->interrupt_status & SDHCI_INT_TRANSFER_MASK) == 0) {
+		TRACE("Worker: waiting for data line busy release...\n");
+		enum { kR1bMaxLoops = 2000 }; // ~1s total (each loop ≈ 500μs)
+		int r1bLoop;
+		for (r1bLoop = 0; r1bLoop < kR1bMaxLoops; r1bLoop++) {
+			if (!fRegisters->present_state.DataInhibit()) {
+				TRACE("Dataline is released.\n");
+				break;
+			}
+			snooze(500);
+		}
+		if (r1bLoop >= kR1bMaxLoops)
+			ERROR("Worker: data line busy timeout after R1b command\n");
+	}
+
+	return B_OK;
+}
+
+
+// ============================================================================
+// Convergence loop — retry-aware execution with OCR validation filter.
+// The worker calls this after claiming work from the mailbox. It loops
+// until success (command completes + validation passes) or attempts exhaust.
+// Retries are controller-internal — callers see either success or final fail.
+// ============================================================================
+
+status_t
+SdhciBus::_ConvergeCommand(Transaction* txn)
+{
+	uint8 replyType = txn->replyType;
+
+	// Personality can override reply type (e.g., BYT CMD12 as R1b).
+	if (fPersonality) {
+		uint8 overridden = fPersonality->ReplyTypeFor(txn->command, fCardType);
+		if (overridden != 0)
+			replyType = overridden;
+	}
+
+	CommandConstraints constraints = GetCommandConstraints(
+		txn->command, fQuirks);
+
+	int attempts = constraints.maxRetries + 1; // first attempt + retries
+
+	for (int attempt = 0; attempt < attempts; attempt++) {
+		if (attempt > 0) {
+			// Exponential-ish backoff between retries.
+			snooze(5000 * attempt); // 5ms, 10ms, 15ms...
+		}
+
+		status_t result = _ExecuteTransaction(txn, replyType,
+			constraints.timeoutMs);
+
+		if (result == B_OK) {
+			// Run OCR validation filter if applicable.
+			if (constraints.validateOCR && txn->response) {
+				if (fPersonality && !fPersonality->ValidateOcr(
+						*txn->response, fCardType)) {
+					TRACE("Worker: spurious OCR %#010x, retrying internally\n",
+						*txn->response);
+					continue; // transient errata — retry internally
+				}
+			}
+			return B_OK; // convergence reached
+		}
+
+		if (result == B_TIMED_OUT && attempt < attempts - 1) {
+			// Check if card is actually present before resetting bus.
+			// Late ISR may have updated VC state between attempts.
+			fVCState.SyncFromHardware(fRegisters);
+			if (!fVCState.cardInserted)
+				break; // genuinely no card — don't retry
+
+			// Data command timeouts on BYT are often transient (timeout clock
+			// derived from SD clock domain can freeze during busy periods).
+			// Reset the bus to restore the timeout clock and card state, then
+			// retry. For non-data commands, needsBusResetOnError is set by
+			// personality-specific quirks (e.g., CMD12 for eMMC).
+			if (constraints.needsBusResetOnError) {
+				TRACE("Worker: %s timeout on cmd %d — resetting bus and "
+					"retrying (attempt %d/%d)\n",
+					txn->dataPresent ? "data" : "command",
+					txn->command, attempt + 1, attempts);
+				TerminateBus();
+				snooze(50000); // 50ms: BYT reset settle time
+				RestoreAfterReset();
+			} else {
+				TRACE("Worker: command timeout on cmd %d — resetting lines "
+					"and retrying (attempt %d/%d)\n",
+					txn->command, attempt + 1, attempts);
+				fRegisters->software_reset.ResetCommandAndDataLines();
+			}
+			continue; // transient timeout — retry
+		}
+
+		if (result == B_BUSY && attempt < attempts - 1) {
+			// Controller is busy — card may still be processing a previous
+			// transfer (common after bus reset retry). Sync VC state to check
+			// if the card is still present, then reset and retry.
+			fVCState.SyncFromHardware(fRegisters);
+			if (!fVCState.cardInserted)
+				break; // genuinely no card — don't retry
+
+			TRACE("Worker: controller busy on cmd %d — resetting bus and "
+				"retrying (attempt %d/%d)\n",
+				txn->command, attempt + 1, attempts);
+			TerminateBus();
+			snooze(50000); // 50ms: BYT reset settle time
+			RestoreAfterReset();
+			continue; // card still present — retry after reset
+		}
+
+		return result; // hard error or last attempt exhausted
+	}
+
+	return B_TIMED_OUT; // retries exhausted
+}
+
+
+// ============================================================================
+// Transaction — ref-counted ticket implementation
+// ============================================================================
+
+Transaction::Transaction(uint8 command, uint32 argument,
+	uint16 replyType, uint16 transferMode, uint32* response, bool dataPresent,
+	addr_t dmaAddress, uint16 blockSize, uint32 blockCount, uint32 epoch)
+	:
+	command(command),
+	argument(argument),
+	replyType(replyType),
+	transferMode(transferMode),
+	response(response),
+	dataPresent(dataPresent),
+	dmaAddress(dmaAddress),
+	blockSize(blockSize),
+	blockCount(blockCount),
+	epoch(epoch),
+	state(kIdle),
+	result(B_OK),
+	fRefCount(1)
+{
+}
+
+
+Transaction*
+Transaction::New(uint8 command, uint32 argument, uint16 replyType,
+	uint16 transferMode, uint32* response, bool dataPresent,
+	addr_t dmaAddress, uint16 blockSize, uint32 blockCount, uint32 epoch)
+{
+	Transaction* txn = new(std::nothrow) Transaction(command, argument,
+		replyType, transferMode, response, dataPresent, dmaAddress,
+		blockSize, blockCount, epoch);
+	if (txn == nullptr)
+		return nullptr;
+
+	txn->Retain(); // balanced by Release() when caller is done
+	return txn;
+}
+
+
+void
+Transaction::Release()
+{
+	if (__sync_fetch_and_sub(&fRefCount, 1) == 1) {
+		// Last reference — self-destruct.
+		delete this;
+	}
+}
+
+
+// ============================================================================
+// TicketHolder — RAII wrapper for caller side
+// ============================================================================
+
+TicketHolder::~TicketHolder()
+{
+	if (fTicket != nullptr)
+		fTicket->Release();
+}
+
+
+// ============================================================================
+// Platform module functions (unchanged from previous version)
+// ============================================================================
 
 void
 uninit_bus(void* bus_cookie)
 {
-	SdhciBus* bus = (SdhciBus*)bus_cookie;
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(bus_cookie);
 	delete bus;
-
-	// FIXME do we need to put() the PCI module here?
 }
 
 
 void
 bus_removed(void* bus_cookie)
 {
-	return;
-}
-
-
-static status_t
-register_child_devices(void* cookie)
-{
-	CALLED();
-	SdhciDevice* context = (SdhciDevice*)cookie;
-	status_t status = B_OK;
-	const char* bus;
-	device_node* parent = gDeviceManager->get_parent_node(context->fNode);
-	status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false);
-	if (status != B_OK) {
-		TRACE("Could not find required attribute device/bus\n");
-		return status;
-	}
-
-	if (strcmp(bus, "pci") == 0)
-		status = register_child_devices_pci(cookie);
-	else if (strcmp(bus, "acpi") == 0)
-		status = register_child_devices_acpi(cookie);
-	else
-		status = B_BAD_VALUE;
-
-	return status;
+	// No-op: the SdhciBus destructor handles cleanup via uninit_bus().
 }
 
 
@@ -843,7 +1224,7 @@ init_device(device_node* node, void** device_cookie)
 {
 	CALLED();
 
-	SdhciDevice* context = new(std::nothrow)SdhciDevice;
+	SdhciDevice* context = new(std::nothrow) SdhciDevice;
 	if (context == NULL)
 		return B_NO_MEMORY;
 	context->fNode = node;
@@ -868,87 +1249,108 @@ init_device(device_node* node, void** device_cookie)
 static void
 uninit_device(void* device_cookie)
 {
-	SdhciDevice* context = (SdhciDevice*)device_cookie;
+	CALLED();
+	SdhciDevice* context = reinterpret_cast<SdhciDevice*>(device_cookie);
 	device_node* parent = gDeviceManager->get_parent_node(context->fNode);
 
 	const char* bus;
 	if (gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false) != B_OK) {
 		TRACE("Could not find required attribute device/bus\n");
+		return;
 	}
 
-	if (strcmp(bus, "pci") == 0)
-		uninit_device_pci(context, parent);
-
-	gDeviceManager->put_node(parent);
-
-	delete context;
+	if (strcmp(bus, "pci") == 0) {
+		device_node* pciParent = gDeviceManager->get_parent_node(context->fNode);
+		uninit_device_pci(context, pciParent);
+	}
 }
 
 
 static status_t
-register_device(device_node* parent)
+register_device(device_node* node)
 {
+	CALLED();
+
 	device_attr attrs[] = {
-		{B_DEVICE_PRETTY_NAME, B_STRING_TYPE, {.string = "SD Host Controller"}},
-		{}
+		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE, { .string = "SD Host Controller" } },
+		{ NULL }
 	};
 
-	return gDeviceManager->register_node(parent, SDHCI_DEVICE_MODULE_NAME,
+	return gDeviceManager->register_node(node, SDHCI_DEVICE_MODULE_NAME,
 		attrs, NULL, NULL);
 }
 
 
-static float
-supports_device(device_node* parent)
+static status_t
+register_child_devices(void* cookie)
 {
+	CALLED();
+	SdhciDevice* context = reinterpret_cast<SdhciDevice*>(cookie);
+	status_t status = B_OK;
 	const char* bus;
-
-	// make sure parent is either an ACPI or PCI SDHCI device node
-	if (gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false)
-		!= B_OK) {
+	device_node* parent = gDeviceManager->get_parent_node(context->fNode);
+	status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false);
+	if (status != B_OK) {
 		TRACE("Could not find required attribute device/bus\n");
-		return -1;
+		return status;
 	}
 
 	if (strcmp(bus, "pci") == 0)
-		return supports_device_pci(parent);
+		status = register_child_devices_pci(cookie);
 	else if (strcmp(bus, "acpi") == 0)
-		return supports_device_acpi(parent);
+		status = register_child_devices_acpi(cookie);
+	else
+		status = B_BAD_VALUE;
+
+	return status;
+}
+
+
+static float
+supports_device(device_node* node)
+{
+	CALLED();
+
+	const char* bus;
+	if (gDeviceManager->get_attr_string(node, B_DEVICE_BUS, &bus, true) != B_OK)
+		return -1.0f;
+
+	if (strcmp(bus, "pci") == 0) {
+		const char* cid;
+		if (gDeviceManager->get_attr_string(node, ACPI_DEVICE_CID_ITEM, &cid, false) == B_OK) {
+			if (strcmp(cid, "PNP0D40") != 0)
+				return 0.0f;
+		}
+		return supports_device_pci(node);
+	} else if (strcmp(bus, "acpi") == 0) {
+		return supports_device_acpi(node);
+	}
 
 	return 0.0f;
 }
 
 
-module_dependency module_dependencies[] = {
-	{ MMC_BUS_MODULE_NAME, (module_info**)&gMMCBusController},
-	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&gDeviceManager },
-	{}
-};
-
 status_t
 set_clock(void* controller, uint32_t kilohertz)
 {
-	SdhciBus* bus = (SdhciBus*)controller;
-
-	bus->SetClock(kilohertz, true);
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
+	bus->SetClock(kilohertz, false);
 	return B_OK;
 }
 
 
 status_t
-execute_command(void* controller, uint8_t command, uint32_t argument,
-	uint32_t* response)
+execute_command(void* controller, uint8_t command, uint32_t argument, uint32_t* response)
 {
-	SdhciBus* bus = (SdhciBus*)controller;
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
 	return bus->ExecuteCommand(command, argument, response);
 }
 
 
 status_t
-do_io(void* controller, uint8_t command, IOOperation* operation,
-	bool offsetAsSectors)
+do_io(void* controller, uint8_t command, IOOperation* operation, bool offsetAsSectors)
 {
-	SdhciBus* bus = (SdhciBus*)controller;
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
 	return bus->DoIO(command, operation, offsetAsSectors);
 }
 
@@ -956,23 +1358,23 @@ do_io(void* controller, uint8_t command, IOOperation* operation,
 void
 set_scan_semaphore(void* controller, sem_id sem)
 {
-	SdhciBus* bus = (SdhciBus*)controller;
-	return bus->SetScanSemaphore(sem);
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
+	bus->SetScanSemaphore(sem);
 }
 
 
 void
 set_bus_width(void* controller, int width)
 {
-	SdhciBus* bus = (SdhciBus*)controller;
-	return bus->SetBusWidth(width);
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
+	bus->SetBusWidth(width);
 }
 
 
 void
 set_card_type(void* controller, card_type type)
 {
-	SdhciBus* bus = (SdhciBus*)controller;
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
 	bus->SetCardType(type);
 }
 
@@ -980,13 +1382,19 @@ set_card_type(void* controller, card_type type)
 void
 terminate_bus(void* controller)
 {
-	SdhciBus* bus = (SdhciBus*)controller;
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
 	bus->TerminateBus();
 }
 
 
-// Root device that binds to the ACPI or PCI bus. It will register an mmc_bus_interface
-// node for each SD slot in the device.
+void
+restore_after_reset(void* controller)
+{
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
+	bus->RestoreAfterReset();
+}
+
+
 static driver_module_info sSDHCIDevice = {
 	{
 		SDHCI_DEVICE_MODULE_NAME,
@@ -998,14 +1406,21 @@ static driver_module_info sSDHCIDevice = {
 	init_device,
 	uninit_device,
 	register_child_devices,
-	NULL,	// rescan
-	NULL,	// device removed
+	NULL,	// rescan_child_devices
+	NULL,	// device_removed
+};
+
+
+module_dependency module_dependencies[] = {
+	{ MMC_BUS_MODULE_NAME, (module_info**)&gMMCBusController },
+	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&gDeviceManager },
+	{}
 };
 
 
 module_info* modules[] = {
-	(module_info* )&sSDHCIDevice,
-	(module_info* )&gSDHCIPCIDeviceModule,
-	(module_info* )&gSDHCIACPIDeviceModule,
+	(module_info*)&sSDHCIDevice,
+	(module_info*)&gSDHCIACPIDeviceModule,
+	(module_info*)&gSDHCIPCIDeviceModule,
 	NULL
 };

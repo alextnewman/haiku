@@ -18,7 +18,7 @@
 #include "mmc.h"
 
 
-#define MMCBUS_TRACE
+//#define MMCBUS_TRACE
 #ifdef MMCBUS_TRACE
 #	define TRACE(x...)		dprintf("\33[33mmmc_bus:\33[0m " x)
 #else
@@ -67,7 +67,7 @@ class CidWrapper {
 class SDCid : public CidWrapper {
 	public:
 		SDCid(const uint32 cid[4])
-			: 
+			:
 			CidWrapper(cid)
 		{
 		}
@@ -124,10 +124,40 @@ class MMCCid : public CidWrapper {
 };
 
 
+enum class InitResult {
+    CardFound,      // successfully enumerated — register node
+    CardBroken,     // card present but init failed — don't register, disarm semaphore
+    NoCard          // no card detected — keep semaphore armed for hot-plug events
+};
+
 extern device_manager_info *gDeviceManager;
 
+// Output parameters from card initialization sequence.
+// Populated by _DoCardInit() when a card is successfully enumerated.
+struct CardInfo {
+	uint8_t				cardType;
+	uint16_t			rca;
+	uint32_t			vendorID;
+	char				productName[7];
+	uint32_t			productSerial;
+	uint16_t			productRevision;
+	uint8_t				manufactureMonth;
+	uint16_t			manufactureYear;
 
-class MMCBus;
+	CardInfo()
+		:
+		cardType(CARD_TYPE_UNKNOWN),
+		rca(0),
+		vendorID(0),
+		productName(),
+		productSerial(0),
+		productRevision(0),
+		manufactureMonth(0),
+		manufactureYear(0)
+	{
+	}
+};
+
 
 class MMCBus {
 public:
@@ -147,15 +177,36 @@ public:
 				void			SetBusWidth(int width);
 				void			SetCardType(card_type type);
 
-				void			AcquireBus() { acquire_sem(fLockSemaphore); }
-				void			ReleaseBus() { release_sem(fLockSemaphore); }
 private:
 				status_t		_ActivateDevice(uint16_t rca);
 				void			_AcquireScanSemaphore();
 				void			_TerminateBus();
+
+				// Shared card initialization inner method.
+				// Runs the complete enumeration sequence (CMD0 through clock-up)
+				// and populates *cardInfo on success. Returns an InitResult that
+				// tells us whether a card was present, broken, or absent — this
+				// determines whether to arm/disarm the scan semaphore afterwards.
+				InitResult		_DoCardInit(CardInfo* cardInfo);
+
+				// Register a successfully enumerated card as a child device.
+				// Called only by _WorkerThread() after _DoCardInit() returns B_OK.
+				void			_RegisterCardNode(const CardInfo& info);
+
+		static	bool		_ValidateOcr(uint32 ocr);
 		static	status_t		_WorkerThread(void*);
 
-private:
+	public:
+				void			AcquireBus() { acquire_sem(fLockSemaphore); }
+				void			ReleaseBus() { release_sem(fLockSemaphore); }
+
+				// Called by mmc_bus_init after fDriverData is set on the MMC bus
+				// root node. Registers the card node so device_manager can probe
+				// for child drivers (mmc_disk). Safe to call unconditionally —
+				// only acts if fInitResult == CardFound.
+				void			RegisterDeferredCard();
+
+	private:
 
 		device_node* 			fNode;
 		mmc_bus_interface* 		fController;
@@ -166,6 +217,14 @@ private:
 		sem_id					fLockSemaphore;
 		uint16					fActiveDevice;
 		card_type				fCardType;
+
+		// Deferred card registration — populated during construction so that
+		// _RegisterCardNode can be called from mmc_bus_init() AFTER fDriverData
+		// is set on the MMC bus root node. Without this, nested probing for
+		// child drivers (mmc_disk) fails because get_driver(parent) returns
+		// B_OK but NULL fDriverData during init_driver execution.
+		CardInfo				fCardInfo;
+		InitResult				fInitResult;
 		// FIXME card type shall be extended to map card type to RCA.
 		// In theory RCA is 16 bit allowing for 2^16 devices on signle bus
 		// Practically this is limited by bus max capacitance(ver low speed)

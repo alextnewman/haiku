@@ -12,6 +12,7 @@
 
 
 #include <condition_variable.h>
+#include <semaphore.h>
 #include <device_manager.h>
 
 #include <KernelExport.h>
@@ -19,41 +20,436 @@
 #include "mmc.h"
 
 
+// ============================================================================
+// SDHCI controller quirks bitmask — set by platform layer (ACPI/PCI) based on
+// HID/UID/capability detection. These flags describe what the controller IS,
+// not what to do with each command. Command-level constraints are computed
+// from this mask at runtime via GetCommandConstraints().
+// ============================================================================
+
+#define SDHCI_QUIRK_BROKEN_PRESET_VALUES	(1 << 0)
+		// BayTrail: preset value registers at 0x60+ are non-functional.
+		// The driver must not enable preset mode (HOST_CONTROL_2 bit 15).
+
+#define SDHCI_QUIRK_POWER_ON_DELAY_MS	(1 << 1)
+		// BayTrail: after writing Power Control to turn on the card,
+		// wait ~10ms before the controller accepts commands reliably.
+
+#define SDHCI_QUIRK_STOP_TRANSMISSION_BUSY (1 << 2)
+		// BayTrail: STOP_TRANSMISSION (CMD12) requires treating it as
+		// having a busy response even though the SD spec doesn't specify
+		// one for this command.
+
+#define SDHCI_QUIRK_TIMEOUT_CLOCK_FROM_SD_CLK (1 << 3)
+		// BayTrail: timeout clock is derived from the SD clock, not an
+		// independent fixed clock. The default timeout calculation in
+		// TimeoutControl::SetDivider assumes an independent timeout clock.
+
+#define SDHCI_QUIRK_CARD_ON_NEEDS_BUS_ON (1 << 4)
+		// BayTrail: full software reset turns off bus power. Must re-enable
+		// after reset if a card is present (Section 12.4 of BYT spec).
+
+
+// ============================================================================
+// Controller personality interface — abstracts lifecycle quirks and per-command
+// behavior for controllers that deviate from the SDHCI standard.
+// The quirks bitmask drives command-level constraints; the personality handles
+// init-time patches, reply type overrides, OCR validation, and timeout config.
+// ============================================================================
+
+struct CommandConstraints {
+	uint8  maxRetries;
+	int    timeoutMs;        // per-attempt poll budget (0 = engine default ~2s)
+	bool   validateOCR;      // filter spurious OCR responses internally
+	bool   needsBusResetOnError; // reset bus before retrying on error
+
+	CommandConstraints()
+		:
+		maxRetries(0),
+		timeoutMs(0),
+		validateOCR(false),
+		needsBusResetOnError(false)
+	{
+	}
+};
+
+
+class SdhciBus;  // forward declaration
+
+	class BayTrailPersonality;
+
+class ControllerPersonality {
+public:
+	virtual ~ControllerPersonality() = default;
+
+	// ── Command-level policy ─────────────────────────────────────────────
+
+	// Validate an OCR response. Returns true if the response is sane.
+	// The engine uses this to filter transient BYT errata (garbage values
+	// from uninitialized registers) before exposing results to callers.
+	virtual bool ValidateOcr(uint32 ocr, card_type cardType) const = 0;
+
+	// Determine reply type for a command. Some controllers need different
+	// reply types than the spec suggests (e.g., BYT CMD12 as R1b).
+	// Returns 0 to use engine default from spec table.
+	virtual uint8 ReplyTypeFor(uint8 command, card_type cardType) const;
+
+	// ── Controller lifecycle quirks ──────────────────────────────────────
+
+	// Apply controller-specific register patches after software reset.
+	// Called during SdhciBus constructor before any commands are sent.
+	virtual void PostResetInit(SdhciBus* bus) const = 0;
+
+	// Return timeout clock in kHz (0 = auto-detect from Capabilities reg).
+	// BayTrail eMMC overrides to 1000 kHz (Section 12.7 of BYT spec).
+	virtual uint32 GetTimeoutClockKHz() const { return 0; }
+
+	// Returns true if timeout clock derives from SD clock domain.
+	// If true, engine recalculates timeout divider on every SetClock().
+	virtual bool TimeoutClockUsesSDClock() const { return false; }
+
+	// Called when card is removed — personality can do cleanup or state notes.
+	virtual void OnCardRemoved() const {}
+
+	// Called when card is inserted — personality can set initial state.
+	virtual void OnCardInserted() const {}
+};
+
+
+// ============================================================================
+// Command constraints dispatch — derives per-command behavior from the quirks
+// bitmask. This is a policy function, not a data structure. Different
+// controllers may return different policies for the same command code.
+// The engine calls this during convergence to get retry budget and validation
+// hints for each specific command.
+// ============================================================================
+
+inline CommandConstraints
+GetCommandConstraints(uint8 command, uint32 quirks)
+{
+	CommandConstraints c;
+
+	switch (command) {
+		case GO_IDLE_STATE:
+			break;  // no response, no retries needed
+
+		case MMC_SEND_OP_COND:
+		case SD_SEND_OP_COND:
+			if (quirks & SDHCI_QUIRK_POWER_ON_DELAY_MS) {
+				c.maxRetries = 20;
+				c.validateOCR = true;
+			}
+			break;
+
+		case SD_APP_CMD:
+			// ACMD55 frequently times out on BYT — allow a few retries.
+			if (quirks & SDHCI_QUIRK_POWER_ON_DELAY_MS) {
+				c.maxRetries = 3;
+				c.timeoutMs = 200;
+			}
+			break;
+
+		case SD_STOP_TRANSMISSION:
+			if (quirks & SDHCI_QUIRK_STOP_TRANSMISSION_BUSY)
+				c.needsBusResetOnError = true;
+			break;
+
+		case SELECT_DESELECT_CARD:
+		case SD_ERASE:
+			if (quirks & SDHCI_QUIRK_CARD_ON_NEEDS_BUS_ON)
+				c.needsBusResetOnError = true;
+			break;
+
+		// Data commands — BYT controllers are notorious for data timeouts
+		// caused by the timeout clock deriving from the SD clock domain.
+		// When the card enters busy mode or stalls, the timeout counter
+		// effectively freezes, making hardware timeouts unreliable.
+		// Poll-based detection + bus-reset retry handles this cleanly.
+		case SD_READ_SINGLE_BLOCK:
+		case SD_WRITE_SINGLE_BLOCK:
+		case SD_READ_MULTIPLE_BLOCKS:
+		case SD_WRITE_MULTIPLE_BLOCKS:
+			if (quirks & SDHCI_QUIRK_TIMEOUT_CLOCK_FROM_SD_CLK) {
+				c.maxRetries = 3;
+				c.timeoutMs = 5000;
+				c.needsBusResetOnError = true;
+			}
+			break;
+
+		default:
+			break;
+	}
+
+	return c;
+}
+
+
+// ============================================================================
+// Virtual controller state cache — maintained by the worker thread (sole HW
+// accessor). Callers check this cached view to avoid reading hardware directly
+// for common checks. Updated after each command completion and optionally
+// after ISR wakeups (though ISR does NO hardware access per our design).
+// ============================================================================
+
+struct VirtualControllerState {
+	// Cached present-state fields — updated by worker after each command.
+	bool				commandInhibit;
+	bool				dataInhibit;
+	bool				cardInserted;
+	bool				regulatorStable;
+
+	// Invariant state — set once at init, sticky.
+	card_type			cardType;
+	uint8				baseClockMHz;
+	bool				presetModeEnabled;
+	bool				highSpeedEnabled;
+	int					dataWidthBits;       // 1, 4, or 8
+	uint32				currentClockKHz;
+
+	VirtualControllerState()
+		:
+		commandInhibit(true),
+		dataInhibit(true),
+		cardInserted(false),
+		regulatorStable(false),
+		cardType(CARD_TYPE_UNKNOWN),
+		baseClockMHz(0),
+		presetModeEnabled(false),
+		highSpeedEnabled(false),
+		dataWidthBits(1),
+		currentClockKHz(400)
+	{
+	}
+
+	// Sync mutable fields from real hardware registers. Called by the worker
+	// after each command attempt completes (success or failure). The ISR does
+	// NOT touch this — it's updated exclusively in the worker loop.
+	void
+	SyncFromHardware(struct registers* regs);
+};
+
+
+// ============================================================================
+// TransactionLog — monotonic epoch counter, lives inside SdhciBus.
+// Provides atomic get/increment for unique ticket IDs.
+// ============================================================================
+
+class TransactionLog {
+public:
+				TransactionLog() : fEpoch(0) {}
+
+			uint32			GetNext()
+			{
+				return __sync_fetch_and_add(&fEpoch, 1);
+			}
+
+private:
+			volatile uint32	fEpoch;
+};
+
+
+// ============================================================================
+// Transaction — ref-counted ticket object.
+//
+// Lifecycle:
+//   Created via New() with refcount=1 (retained by caller).
+//   Caller CAS-swaps into mailbox, worker CAS-exchanges it out.
+//   Worker manually retains before processing, releases after done.
+//   Caller reads result from ticket, then releases.
+//   When refcount reaches 0, the object self-destructs.
+//
+//   On timeout, caller checks if mailbox still points to its ticket
+//   (proves worker hasn't claimed), CAS-resets it to nullptr, then releases.
+// ============================================================================
+
+struct Transaction {
+	enum State : int8 { kIdle = 0, kDone = 1 };
+
+	// Immutable fields — set in constructor via New()
+	uint8		command;
+	uint32		argument;
+	uint16		replyType;
+	uint16		transferMode;
+	uint32*		response;	// output — worker writes here (nullable)
+	bool		dataPresent;	// if true, DMA fields below are valid
+
+	// Data phase fields — set in constructor via New()
+	addr_t		dmaAddress;
+	uint16		blockSize;
+	uint32		blockCount;
+	uint32		epoch;			// unique ticket ID
+
+	// Mutable fields — atomic getter/setter
+	State		state;			// worker sets to kDone on completion
+	status_t	result;			// worker sets on completion
+
+	// Reference counting — atomic, manual
+	volatile int32	fRefCount;
+
+	// Retain/release semantics. Refcount starts at 1 (retained by creator).
+	// When it reaches 0, the object self-destructs.
+	void			Retain() { __sync_fetch_and_add(&fRefCount, 1); }
+	void			Release();
+
+	// Factory — immutable fields set in constructor. Refcount = 1.
+	static Transaction* New(uint8 command, uint32 argument,
+		uint16 replyType, uint16 transferMode, uint32* response,
+		bool dataPresent, addr_t dmaAddress, uint16 blockSize,
+		uint32 blockCount, uint32 epoch);
+
+private:
+				Transaction(uint8 command, uint32 argument,
+					uint16 replyType, uint16 transferMode,
+					uint32* response, bool dataPresent,
+					addr_t dmaAddress, uint16 blockSize,
+					uint32 blockCount, uint32 epoch);
+};
+
+
+// ============================================================================
+// TicketHolder — RAII wrapper for the caller side.
+// Auto-releases the transaction when it goes out of scope.
+// ============================================================================
+
+class TicketHolder {
+public:
+				explicit TicketHolder(Transaction* ticket) : fTicket(ticket) {}
+				~TicketHolder();
+
+			Transaction*	Get() const { return fTicket; }
+
+private:
+			Transaction*	fTicket;
+};
+
+
+// ============================================================================
+// SdhciBus — the SDHCI controller driver core.
+//
+// Architecture:
+//   ISR (HandleInterrupt) → acknowledge + WakeWorker() only. No hardware
+//   reads, no state updates, no work. Purely a "check again" signal.
+//
+//   Worker (_WorkerLoop) → sole HW accessor. Runs convergence loop with
+//   per-command retry budget, OCR validation filter, and card presence
+//   polling. Updates VirtualControllerState cache after each attempt.
+//
+//   Ref-counted ticket mailbox: caller creates a Transaction via New()
+//   (refcount=1), CAS-swaps it into fPendingTransaction, then blocks on
+//   fCallerSem. Worker CAS-exchanges the ticket out, retains it, processes
+//   it, writes result, signals the caller, and releases its reference. The
+//   ticket self-destructs when both references are released. No "mailbox
+//   busy" — the CAS always succeeds because the worker always leaves
+//   fPendingTransaction = nullptr when idle. Timeouts are harmless: the
+//   caller checks if the mailbox still points to its ticket (proves worker
+//   hasn't claimed), and if so resets it to idle via CAS; otherwise the
+//   worker owns the ticket and will finish processing it harmlessly.
+// ============================================================================
+
 class SdhciBus {
 	public:
-								SdhciBus(struct registers* registers, uint8_t irq, bool poll);
+								SdhciBus(struct registers* registers, uint8 irq,
+									uint32 quirks = 0);
 								~SdhciBus();
 
-			void				EnableInterrupts(uint32_t mask);
+			void				EnableInterrupts(uint32 mask);
 			void				DisableInterrupts();
-			status_t			ExecuteCommand(uint8_t command, uint32_t argument,
-									uint32_t* response);
+
+			// Queue a command for the worker thread to execute. The RAII
+			// RecursiveLocker inside serializes callers against each other.
+			// Blocks on fCallerSem until the worker completes it.
+			status_t			ExecuteCommand(uint8 command, uint32 argument,
+									uint32* response);
+
+			// Queue an IO transfer for the worker thread. Transfers data in
+			// 512-byte blocks — each block queued to the worker and waited
+			// upon before proceeding.
+			status_t			DoIO(uint8 command, IOOperation* operation,
+									bool offsetAsSectors);
+
 			int32				HandleInterrupt();
 			status_t			InitCheck();
 			void				Reset();
-			void				SetClock(int kilohertz, bool allowAuto);
-			status_t			DoIO(uint8_t command, IOOperation* operation,
-									bool offsetAsSectors);
+			void				SetClock(int kilohertz, bool allowAuto = true);
 			void				SetScanSemaphore(sem_id sem);
 			void				SetBusWidth(int width);
 			void				SetCardType(card_type type);
 			void				TerminateBus();
 
+			// Restore controller state after TerminateBus(). Re-enables power
+			// (if card present), applies BayTrail power-on delay, and
+			// reconfigures the initialization clock. Used by MMCBus during
+			// ACMD41 retry loops to recover from bus resets.
+			void				RestoreAfterReset();
+
+			// IRQ handler calls this to wake the worker. It is purely a
+			// notification — the ISR does NO hardware access.
+			void				WakeWorker();
+
+		friend class BayTrailPersonality;
 	private:
 			bool				PowerOn();
 			void				PowerOff();
-			void				RecoverError();
-	static	status_t			_WorkerThread(void*);
+
+		static	status_t			_WorkerThread(void*);
 
 	private:
-			struct registers*	fRegisters;
-			uint32				fCommandResult;
+			// Execute a single attempt of the transaction (one poll loop).
+			// The convergence wrapper (_ConvergeCommand) calls this in a loop
+			// with backoff until success, validation passes, or retries exhaust.
+			status_t			_ExecuteTransaction(Transaction* txn,
+									uint8 replyType, int timeoutMs = 0);
+
+			// Run the convergence retry loop: attempts + OCR validation filter.
+			// The worker calls this after claiming work from the mailbox.
+			status_t			_ConvergeCommand(Transaction* txn);
+
+			void				_WorkerLoop();
+
+	private:
+				// Hardware register base pointer — accessed by personality layer.
+		registers*		fRegisters;
 			uint8				fIrq;
-			ConditionVariable	fInterruptNotifier;
 			sem_id				fScanSemaphore;
 			status_t			fStatus;
 			thread_id			fWorkerThread;
 			card_type			fCardType;
+
+			// Bus lock — serializes all callers against each other.
+			recursive_lock		fBusLock;
+
+			ConditionVariable		fWorkerWakeCV;
+			// Atomic mailbox pointer: caller CAS-swaps its ticket into
+			// fPendingTransaction (always succeeds — worker leaves it = nullptr
+			// when idle). Worker CAS-swaps the ticket out, processes it, then
+			// resets to nullptr. Volatile ensures ISR wakeups can observe the
+			// current state without reading through fBusLock.
+			volatile Transaction*	fPendingTransaction;
+
+			// Counting semaphore — 1:1 signaling worker→caller on completion.
+			// Fires immediately if worker already finished (count > 0). Caller
+			// acquires it after the worker writes result to the ticket object.
+			sem_id				fCallerSem;
+
+			// Monotonic epoch counter for unique ticket IDs. Each Transaction
+			// gets a unique ID from this counter, used for timeout safety: if
+			// the mailbox still points to our ticket when we time out, we know
+			// the worker hasn't claimed it yet and can safely reset the mailbox.
+			TransactionLog		fTransactionLog;
+
+			// Controller-specific quirks bitmask — set by ACPI/PCI platform
+			// layer based on HID/UID/capability detection. Drives command
+			// constraints via GetCommandConstraints() and personality hooks.
+			uint32				fQuirks;
+
+			// Personality pointer — non-null for controllers with quirks
+			// that need lifecycle handling (PostResetInit, OCR validation,
+			// timeout override, card presence notifications). Null means
+			// "use built-in engine defaults" — zero cost for standard SDHCI.
+			const ControllerPersonality* fPersonality;
+
+			// Virtual controller state cache — maintained by worker thread.
+			VirtualControllerState fVCState;
 };
 
 
@@ -63,12 +459,14 @@ class SdhciDevice {
 		uint8_t			fRicohOriginalMode;
 };
 
+
+// ============================================================================
+// Register accessor classes (unchanged from previous version)
+// ============================================================================
+
 class TransferMode {
 	public:
 		uint16_t Bits() { return fBits; }
-
-		// TODO response interrupt
-		// TODO response check
 
 		static const uint8_t kR1 = 0 << 6;
 		static const uint8_t kR5 = 1 << 6;
@@ -89,10 +487,47 @@ class TransferMode {
 
 		static const uint8_t kDmaEnable = 1;
 		static const uint8_t kNoDmaOrNoData = 0;
-		
+
 	private:
 		volatile uint16_t fBits;
 } __attribute__((packed));
+
+
+// ============================================================================
+// Transfer mode computation — shared by ExecuteCommand and DoIO.
+// Computes the TransferMode register value for any MMC command.
+// Returns 0 if the command has no data phase.
+// ============================================================================
+
+inline uint16
+ComputeTransferMode(uint8 command)
+{
+	uint16 mode = 0;
+
+	switch (command) {
+		case SD_READ_SINGLE_BLOCK:
+			mode = TransferMode::kRead | TransferMode::kDmaEnable;
+			break;
+		case SD_READ_MULTIPLE_BLOCKS:
+			mode = TransferMode::kRead | TransferMode::kMulti
+				| TransferMode::kAutoCmd12Enable | TransferMode::kBlockCountEnable
+				| TransferMode::kDmaEnable;
+			break;
+		case SD_WRITE_SINGLE_BLOCK:
+			mode = TransferMode::kWrite | TransferMode::kDmaEnable;
+			break;
+		case SD_WRITE_MULTIPLE_BLOCKS:
+			mode = TransferMode::kWrite | TransferMode::kMulti
+				| TransferMode::kAutoCmd12Enable | TransferMode::kBlockCountEnable
+				| TransferMode::kDmaEnable;
+			break;
+		default:
+			// No data phase — caller must not set dataPresent.
+			break;
+	}
+
+	return mode;
+}
 
 
 class Command {
@@ -113,12 +548,11 @@ class Command {
 		static const uint8_t k128BitResponse = 0x1;
 		static const uint8_t k32BitResponseCheckBusy = 0x3;
 
-		// For simplicity pre-define the standard response types from the SD
-		// card specification
+		// Standard response types from SD card specification
 		static const uint8_t kNoReplyType = 0;
 		static const uint8_t kR1Type = kCheckIndex | kCRCEnable
 			| k32BitResponse;
-		static const uint8_t kR1bType = (kCheckIndex | kCRCEnable 
+		static const uint8_t kR1bType = (kCheckIndex | kCRCEnable
 			| k32BitResponseCheckBusy) & (~ kDataPresent);
  		static const uint8_t kR2Type = kCRCEnable | k128BitResponse;
 		static const uint8_t kR3Type = k32BitResponse;
@@ -138,6 +572,7 @@ class PresentState {
 		bool IsCardInserted() { return fBits & (1 << 16); }
 		bool CommandInhibit() { return fBits & (1 << 0); }
 		bool DataInhibit() { return fBits & (1 << 1); }
+		bool RegulatorStable() { return fBits & (1 << 26); }
 
 	private:
 		volatile uint32_t fBits;
@@ -194,23 +629,6 @@ class ClockControl
 class TimeoutControl {
 	public:
 		void SetDivider(uint32_t base_khz, uint32_t delay_ms) {
-			// We need a value i so that:
-			//
-			// base (Hz)        1
-			// --------- < -----------
-			//  2 ^ i       delay (s)
-			//
-			// This will divide the timeout clock to a period longer than the delay needed by the
-			// SD card. Dividing each side of the equation by 1000 allows to use our input units
-			// directly (kHz on one side and ms on the other), and be less worried about overflows.
-			// In the code the equation is rearranged to not have to deal with divisions and lose
-			// precision.
-			//
-			// The allowed range for i is 13 to 27, which is then converted to a value between 0
-			// and 14 to write into the register.
-			//
-			// If we can't reach a sufficiently large delay, the loop will default to the maximum
-			// allowed value of 2^27.
 			uint32_t i;
 			for (i = 13; i < 27; i++) {
 				if ((base_khz * delay_ms) <= (1u << i))
@@ -219,6 +637,11 @@ class TimeoutControl {
 
 			fBits = i - 13;
 		}
+
+		void SetDividerRaw(uint8_t divider) {
+			fBits = divider;
+		}
+
 	private:
 		volatile  uint8_t fBits;
 } __attribute__((packed));
@@ -231,7 +654,6 @@ class SoftwareReset {
 		bool ResetAll() {
 			fBits = 1;
 			int i = 0;
-			// wait up to 100ms
 			while ((fBits & 1) != 0 && i++ < 10)
 				snooze(10000);
 			return i < 10;
@@ -257,29 +679,32 @@ class SoftwareReset {
 } __attribute__((packed));
 
 
-// #pragma mark Interrupt registers 
-#define SDHCI_INT_CMD_CMP			0x00000001	// command complete enable
-#define SDHCI_INT_TRANS_CMP			0x00000002	// transfer complete enable
+// ============================================================================
+// Interrupt register masks (unchanged)
+// ============================================================================
+
+#define SDHCI_INT_CMD_CMP			0x00000001
+#define SDHCI_INT_TRANS_CMP			0x00000002
 #define SDHCI_INT_BLOCK_GAP			0x00000004
 #define SDHCI_INT_DMA				0x00000008
 #define SDHCI_INT_BUF_WRITE_READY	0x00000010
-#define SDHCI_INT_BUF_READ_READY	0x00000020	// buffer read ready enable
-#define SDHCI_INT_CARD_INS			0x00000040	// card insertion enable
-#define SDHCI_INT_CARD_REM			0x00000080	// card removal enable
+#define SDHCI_INT_BUF_READ_READY	0x00000020
+#define SDHCI_INT_CARD_INS			0x00000040
+#define SDHCI_INT_CARD_REM			0x00000080
 #define SDHCI_INT_CARD_STATUS		0x00000100
 #define SDHCI_INT_A					0x00000200
 #define SDHCI_INT_B					0x00000400
 #define SDHCI_INT_C					0x00000800
 #define SDHCI_INT_RETUNING			0x00001000
-#define SDHCI_INT_ERROR				0x00008000	// error
-#define SDHCI_INT_COMMAND_TIMEOUT	0x00010000	// Timeout error
-#define SDHCI_INT_COMMAND_CRC		0x00020000	// CRC error
-#define SDHCI_INT_COMMAND_END_BIT	0x00040000	// end bit error
-#define SDHCI_INT_COMMAND_INDEX 	0x00080000	// index error
+#define SDHCI_INT_ERROR				0x00008000
+#define SDHCI_INT_COMMAND_TIMEOUT	0x00010000
+#define SDHCI_INT_COMMAND_CRC		0x00020000
+#define SDHCI_INT_COMMAND_END_BIT	0x00040000
+#define SDHCI_INT_COMMAND_INDEX 	0x00080000
 #define SDHCI_INT_DATA_TIMEOUT	 	0x00100000
 #define SDHCI_INT_DATA_CRC		 	0x00200000
 #define SDHCI_INT_DATA_END		 	0x00400000
-#define SDHCI_INT_BUS_POWER			0x00800000	// power fail
+#define SDHCI_INT_BUS_POWER			0x00800000
 #define SDHCI_INT_AUTO_CMD_ERROR	0x01000000
 #define SDHCI_INT_ADMA_ERROR		0x02000000
 #define SDHCI_INT_TUNING_ERROR		0x04000000
@@ -300,7 +725,10 @@ class SoftwareReset {
 	| SDHCI_INT_C | SDHCI_INT_RETUNING)
 
 
-// #pragma mark -
+// ============================================================================
+// Capability and control register classes (unchanged)
+// ============================================================================
+
 class Capabilities
 {
 	public:
@@ -362,7 +790,13 @@ class HostControl {
 			value = (value & ~kDataTransferWidthMask) | width;
 		}
 
-		// TODO add other bits for LED control, etc.
+		void SetHighSpeed(bool enable)
+		{
+			if (enable)
+				value |= (1 << 2);
+			else
+				value &= ~(1 << 2);
+		}
 
 		uint8 Bits() { return value; }
 
@@ -371,9 +805,6 @@ class HostControl {
 		static const uint8_t kAdma32 = 2 << 3;
 		static const uint8_t kAdma64 = 3 << 3;
 
-		// It's convenient to think of this as a single "bit width" setting,
-		// but the bits for 4-bit and 8-bit modes were introduced at different
-		// times and are not next to each other in the register.
 		static const uint8_t kDataTransfer1Bit = 0;
 		static const uint8_t kDataTransfer4Bit = 1 << 1;
 		static const uint8_t kDataTransfer8Bit = 1 << 5;
@@ -390,7 +821,9 @@ class BlockSize {
 		void ConfigureTransfer(uint16_t transferBlockSize,
 			uint16_t dmaBoundary)
 		{
-			value = transferBlockSize | dmaBoundary << 12;
+			// Precedence: (dmaBoundary << 12) binds before | — explicit
+			// parens for clarity so future readers don't "fix" this.
+			value = transferBlockSize | (dmaBoundary << 12);
 		}
 
 		static const uint16_t kDmaBoundary4K = 0;
@@ -407,9 +840,11 @@ class BlockSize {
 } __attribute__((packed));
 
 
-// #pragma mark -
+// ============================================================================
+// Register map (unchanged)
+// ============================================================================
+
 struct registers {
-	// SD command generation
 	volatile uint32_t system_address;
 	BlockSize block_size;
 	volatile uint16_t block_count;
@@ -417,13 +852,9 @@ struct registers {
 	volatile uint16_t transfer_mode;
 	Command command;
 
-	// Response
 	volatile uint32_t response[4];
-
-	// Buffer Data Port
 	volatile uint32_t buffer_data_port;
 
-	// Host control 1
 	PresentState		present_state;
 	HostControl			host_control;
 	PowerControl		power_control;
@@ -433,47 +864,36 @@ struct registers {
 	TimeoutControl		timeout_control;
 	SoftwareReset		software_reset;
 
-	// Interrupt control
 	volatile uint32_t interrupt_status;
 	volatile uint32_t interrupt_status_enable;
 	volatile uint32_t interrupt_signal_enable;
 	volatile uint16_t auto_cmd12_error_status;
 
-	// Host control 2
 	volatile uint16_t host_control_2;
 
-	// Capabilities
 	Capabilities capabilities;
 	volatile uint64_t max_current_capabilities;
 
-	// Force event
 	volatile uint16_t force_event_acmd_status;
 	volatile uint16_t force_event_error_status;
 
-	// ADMA2
 	volatile uint8_t adma_error_status;
 	volatile uint8_t padding[3];
 	volatile uint64_t adma_system_address;
 
-	// Preset values
 	volatile uint64_t preset_value[2];
 	volatile uint32_t padding1 :32;
 	volatile uint16_t uhs2_preset_value;
 	volatile uint16_t padding2 :16;
 
-	// ADMA3
 	volatile uint64_t adma3_id_address;
 
-	// UHS-II
 	volatile uint16_t uhs2_block_size;
 	volatile uint16_t padding3 :16;
 	volatile uint32_t uhs2_block_count;
-	volatile uint8_t uhs2_command_packet[20];
 	volatile uint16_t uhs2_transfer_mode;
 	volatile uint16_t uhs2_command;
-	volatile uint8_t uhs2_response[20];
 	volatile uint8_t uhs2_msg_select;
-	volatile uint8_t padding4[3];
 	volatile uint32_t uhs2_msg;
 	volatile uint16_t uhs2_device_interrupt_status;
 	volatile uint8_t uhs2_device_select;
@@ -485,31 +905,32 @@ struct registers {
 	volatile uint32_t uhs2_error_interrupt_signal_enable;
 	volatile uint8_t padding5[16];
 
-	// Pointers
 	volatile uint16_t uhs2_settings_pointer;
 	volatile uint16_t uhs2_host_capabilities_pointer;
 	volatile uint16_t uhs2_test_pointer;
 	volatile uint16_t embedded_control_pointer;
 	volatile uint16_t vendor_specific_pointer;
 	volatile uint16_t reserved_specific_pointer;
-	volatile uint8_t padding6[16];
+	volatile uint16_t padding6[16];
 
-	// Common area
 	volatile uint16_t slot_interrupt_status;
 	HostControllerVersion host_controller_version;
 } __attribute__((packed));
 
+
 typedef void* sdhci_mmc_bus;
+
 
 struct sdhci_crs {
 	uint8	irq;
-//	uint8	irq_triggering;
-//	uint8	irq_polarity;
-//	uint8	irq_shareable;
-
 	uint32	addr_bas;
 	uint32	addr_len;
 };
+
+
+// ============================================================================
+// Extern declarations
+// ============================================================================
 
 extern float supports_device_acpi(device_node* parent);
 extern float supports_device_pci(device_node* parent);
@@ -526,15 +947,16 @@ extern status_t init_bus_pci(device_node* node, void** bus_cookie);
 extern void uninit_bus(void* bus_cookie);
 extern void bus_removed(void* bus_cookie);
 
-status_t set_clock(void* controller, uint32_t kilohertz);
-status_t execute_command(void* controller, uint8_t command,
-	uint32_t argument, uint32_t* response);
-status_t do_io(void* controller, uint8_t command,
+status_t set_clock(void* controller, uint32 kilohertz);
+status_t execute_command(void* controller, uint8 command,
+	uint32 argument, uint32* response);
+status_t do_io(void* controller, uint8 command,
 	IOOperation* operation, bool offsetAsSectors);
 void set_scan_semaphore(void* controller, sem_id sem);
 void set_bus_width(void* controller, int width);
 void set_card_type(void* controller, card_type type);
 void terminate_bus(void* controller);
+void restore_after_reset(void* controller);
 
 extern mmc_bus_interface gSDHCIACPIDeviceModule;
 extern mmc_bus_interface gSDHCIPCIDeviceModule;

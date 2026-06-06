@@ -105,6 +105,11 @@ typedef struct mmc_bus_interface {
 		// Set the data bus width to 1, 4 or 8 bit mode.
 	void (*terminate_bus)(void* controller);
 	void (*set_card_type)(void* controller, card_type type);
+	void (*restore_after_reset)(void* controller);
+		// Restore controller state after terminate_bus(). Re-enables power,
+		// applies BayTrail-style power-on delay, reconfigures the init clock,
+		// and reinstates interrupt masks. Used by mmc_bus during ACMD41
+		// retry loops to recover from bus resets.
 } mmc_bus_interface;
 
 

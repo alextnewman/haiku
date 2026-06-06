@@ -76,6 +76,36 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 	gDeviceManager->put_node(acpiParent);
 	gDeviceManager->put_node(parent);
 
+	// Detect platform-specific quirks before initializing the bus.
+	// The ACPI HID/UID identifies which BayTrail controller this is.
+	uint32_t quirks = 0;
+	const char* hid;
+	if (gDeviceManager->get_attr_string(node, ACPI_DEVICE_HID_ITEM, &hid,
+			false) == B_OK) {
+		// All Intel BayTrail SDHCI controllers share common quirks:
+		//   - Broken preset value registers
+		//   - Power-on delay required after setting VDD
+		// Additional quirks depend on the specific controller instance.
+		if (strncmp(hid, "80860F", 6) == 0 || strcmp(hid, "INT33BB") == 0
+			|| strcmp(hid, "INT33BD") == 0) {
+			TRACE("BayTrail SDHCI controller detected (HID=%s)\n", hid);
+			quirks = SDHCI_QUIRK_BROKEN_PRESET_VALUES
+				| SDHCI_QUIRK_POWER_ON_DELAY_MS;
+
+			// BYT eMMC controller: STOP_TRANSMISSION needs busy flag.
+			if (strcmp(hid, "80860F14") == 0) {
+				const char* uid = NULL;
+				gDeviceManager->get_attr_string(node, ACPI_DEVICE_UID_ITEM,
+					&uid, false);
+				// UID=1 is the primary eMMC controller on BYT.
+				if (uid != NULL && strcmp(uid, "1") == 0) {
+					quirks |= SDHCI_QUIRK_STOP_TRANSMISSION_BUSY;
+					TRACE("BYT quirk: STOP_TRANSMISSION will require busy flag\n");
+				}
+			}
+		}
+	}
+
 	// Ignore invalid bars
 	TRACE("Register SD bus\n");
 
@@ -112,14 +142,17 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 	uint8_t irq = crs.irq;
 	TRACE("irq interrupt line: %d\n", irq);
 
-	SdhciBus* bus = new(std::nothrow) SdhciBus(_regs, irq, true);
+	// Pass detected quirks to the SdhciBus constructor. The worker thread
+	// is always started — it's the sole HW accessor and handles spurious
+	// interrupts via polling with cookie-based stale discard.
+	SdhciBus* bus = new(std::nothrow) SdhciBus(_regs, irq, quirks);
 
 	status_t status = B_NO_MEMORY;
-	if (bus != NULL)
+	if (bus != nullptr)
 		status = bus->InitCheck();
 
 	if (status != B_OK) {
-		if (bus != NULL)
+		if (bus != nullptr)
 			delete bus;
 		else
 			delete_area(regs_area);
@@ -137,7 +170,7 @@ status_t
 register_child_devices_acpi(void* cookie)
 {
 	CALLED();
-	SdhciDevice* context = (SdhciDevice*)cookie;
+	SdhciDevice* context = reinterpret_cast<SdhciDevice*>(cookie);
 	device_node* parent = gDeviceManager->get_parent_node(context->fNode);
 	acpi_device_module_info* acpi;
 	acpi_device* device;
@@ -156,6 +189,16 @@ register_child_devices_acpi(void* cookie)
 		{ B_DEVICE_FIXED_CHILD, B_STRING_TYPE,
 			{.string = MMC_BUS_MODULE_NAME} },
 		{ B_DEVICE_BUS, B_STRING_TYPE, {.string = "mmc"} },
+		// Critical: device_manager uses this to discover mmc_disk as a
+		// child driver of card nodes registered under this slot. The
+		// mmc_bus_supports_parent() function searches recursively up the
+		// parent chain for B_DEVICE_BUS == "mmc". Without this attribute on
+		// the SDHCI slot node itself (which is the grandparent of card
+		// nodes), device_manager fails to find it on ACPI because the card
+		// node's only parent is the SDHCI slot, not an intermediate MMC bus
+		// root. PCI works because type/subtype matching in _GetNextDriverPath
+		// causes mmc_disk to be probed even without this attribute.
+		{ "device/bus", B_STRING_TYPE, {.string = "mmc"} },
 
 		// DMA properties
 		// The high alignment is to force access only to complete sectors
@@ -201,13 +244,12 @@ supports_device_acpi(device_node* parent)
 		return 0.0f;
 	}
 
+	// The CID determines whether an ACPI device is a host controller at all.
+	// Reject early if no valid compatible ID.
 	if (gDeviceManager->get_attr_string(parent, ACPI_DEVICE_CID_ITEM, &cid, false)) {
 		TRACE("No cid attribute\n");
 		return 0.0f;
 	}
-
-	// The HID and UID determine whether a given host controller is SD, SDIO, or eMMC.
-	// The CID determines whether an ACPI device is a host controller at all.
 	if (strcmp(cid, "PNP0D40") != 0) {
 		return 0.0f;
 	}
@@ -241,4 +283,5 @@ mmc_bus_interface gSDHCIACPIDeviceModule = {
 	.set_bus_width = set_bus_width,
 	.terminate_bus = terminate_bus,
 	.set_card_type = set_card_type,
+	.restore_after_reset = restore_after_reset,
 };

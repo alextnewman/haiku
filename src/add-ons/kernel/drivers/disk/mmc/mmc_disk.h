@@ -33,6 +33,7 @@ typedef struct {
 	void* parentCookie;
 	mmc_device_interface* mmc;
 	uint16_t rca;
+	uint8_t cardType;
 	uint32_t flags;
 
 	device_geometry geometry;
