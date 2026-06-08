@@ -9,6 +9,8 @@
 #include "Driver.h"
 #include "ObjectTable.h"
 
+#include <ByteOrder.h>
+
 #include <new>
 #include <stdio.h>
 #include <string.h>
@@ -81,6 +83,8 @@ ObjectTable::_ParseEntries(uint8* data, size_t length)
 		uint8* entry = data + (i * 6);
 
 		fObjects[i].type = entry[0];
+		// Object table entries are big-endian per spec Section 3.2
+		// entry[1] is high byte, entry[2] is low byte — convert to host order
 		fObjects[i].startAddress = (entry[1] << 8) | entry[2];
 		fObjects[i].size = entry[3] + 1;
 		fObjects[i].instances = entry[4] + 1;

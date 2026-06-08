@@ -6,7 +6,6 @@
 #define _I2C_ATMEL_MXT_DEVICE_H
 
 
-#include <condition_variable.h>
 #include <i2c.h>
 #include <keyboard_mouse_driver.h>
 
@@ -55,7 +54,6 @@ public:
 								MxtDevice(device_node* parent,
 									i2c_device_interface* i2c,
 									i2c_device i2cCookie);
-								MxtDevice(const MxtDevice& other);
 								~MxtDevice();
 
 			status_t			InitCheck() const { return fStatus; }
@@ -97,13 +95,12 @@ private:
 			status_t				_InitializePowerConfig();
 			status_t				_ReadTouchResolution();
 			status_t				_ReadMessage(uint8* buffer, size_t length);
-			void				_ProcessMessages();
 			status_t				_ApplyDefaultConfig();
 
-			// Poller thread — reads T5 FIFO and signals condvar
-			static int32			_PollThread(void* cookie);
-			void				_StartPolling();
-			void				_StopPolling();
+			// Worker thread — reads T5 in a loop, ping-pong with caller via semaphore
+			static int32			_WorkerThread(void* cookie);
+			void				_StartWorker();
+			void				_StopWorker();
 
 private:
 			status_t			fStatus;
@@ -113,8 +110,6 @@ private:
 
 			char *				fPublishPath;
 
-			i2c_hid_descriptor	fDescriptor;
-
 			device_node*			fParent;
 
 			i2c_device_interface*	fI2C;
@@ -123,11 +118,8 @@ private:
 			status_t			fReportStatus;
 			uint8				fCurrentReport[MXT_MSG_SIZE];
 			int					fCurrentReportLength;
-			int32				fBusyCount;
 
-			ConditionVariable		fConditionVariable;
-
-			thread_id				fPollThread;
+			sem_id				fSemaphore;
 
 			touchpad_specs			fHardwareSpecs;
 
@@ -137,8 +129,11 @@ private:
 			bool				fHighPrecision;
 			bool				fHasT9;
 			bool				fHasT100;
+			uint8				fLastReportBytes[5]; // track changes for tracing
+			uint16				fT9Address;
 			uint8				fT9ReportIDMin;
 			uint8				fT9ReportIDMax;
+			uint16				fT100Address;
 			uint8				fT100ReportIDMin;
 			uint8				fT100ReportIDMax;
 			uint32				fT5Address;
@@ -156,6 +151,8 @@ private:
 			uint16				fTouchYSize;
 			uint8				fTouchOrientation;
 			int32				fTouchSlots;
+
+			thread_id				fWorkerThread;
 
 	};
 

@@ -320,6 +320,8 @@ driver_module_info i2c_atmel_mxt_driver_module = {
 	i2c_atmel_mxt_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	NULL,	// suspend
+	NULL,	// resume
 };
 
 

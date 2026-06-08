@@ -11,6 +11,7 @@
 #include "MxtConfig.h"
 #include "MxtDevice.h"
 
+#include <ByteOrder.h>
 #include <kernel.h>
 
 #include <stdlib.h>
@@ -31,13 +32,15 @@ MxtDevice::MxtDevice(device_node* parent, i2c_device_interface* i2c,
 		fI2CCookie(i2cCookie),
 		fReportStatus(B_NO_INIT),
 		fCurrentReportLength(0),
-		fBusyCount(0),
 		fReportID(0),
 		fHighPrecision(false),
 		fHasT9(false),
 		fHasT100(false),
+		fLastReportBytes(),
+		fT9Address(0),
 		fT9ReportIDMin(0),
 		fT9ReportIDMax(0),
+		fT100Address(0),
 		fT100ReportIDMin(0),
 		fT100ReportIDMax(0),
 		fT5Address(0),
@@ -54,7 +57,8 @@ MxtDevice::MxtDevice(device_node* parent, i2c_device_interface* i2c,
 		fTouchXSize(0),
 		fTouchYSize(0),
 		fTouchOrientation(0),
-		fTouchSlots(0)
+		fTouchSlots(0),
+		fWorkerThread(-1)
 {
 	TRACE("Creating MXT device\n");
 
@@ -66,83 +70,61 @@ MxtDevice::MxtDevice(device_node* parent, i2c_device_interface* i2c,
 	fHardwareSpecs.realMaxPressure = 255;
 	fHardwareSpecs.maxPressure = 255;
 
+	// Initialize last report bytes tracker (set to invalid so first real data triggers a log)
+	memset(fLastReportBytes, 0xFF, sizeof(fLastReportBytes));
+
+	// Semaphore for worker<->caller ping-pong.
+	// Count starts at 1: caller gets the ball first (may read stale data),
+	// then worker writes fresh data and passes it back.
+	fSemaphore = create_sem(1, "mxt report");
+	if (fSemaphore < B_OK) {
+		ERROR("failed to create semaphore\n");
+		fStatus = B_ERROR;
+		return;
+	}
+
 	fStatus = B_OK;
 }
 
 
-MxtDevice::MxtDevice(const MxtDevice& other)
-	:	fStatus(other.fStatus),
-		fOpenCount(0),
-		fRemoved(false),
-		fPublishPath(NULL),
-		fParent(other.fParent),
-		fI2C(other.fI2C),
-		fI2CCookie(other.fI2CCookie),
-		fReportStatus(other.fReportStatus),
-		fCurrentReportLength(0),
-		fBusyCount(0),
-		fReportID(other.fReportID),
-		fHighPrecision(other.fHighPrecision),
-		fHasT9(other.fHasT9),
-		fHasT100(other.fHasT100),
-		fT9ReportIDMin(other.fT9ReportIDMin),
-		fT9ReportIDMax(other.fT9ReportIDMax),
-		fT100ReportIDMin(other.fT100ReportIDMin),
-		fT100ReportIDMax(other.fT100ReportIDMax),
-		fT5Address(other.fT5Address),
-		fT5MsgSize(other.fT5MsgSize),
-		fT6Address(other.fT6Address),
-		fT6ReportID(other.fT6ReportID),
-		fT7Address(other.fT7Address),
-		fT7Idle(other.fT7Idle),
-		fT7Active(other.fT7Active),
-		fT18Address(other.fT18Address),
-		fT44Address(other.fT44Address),
-		fTouchXRange(other.fTouchXRange),
-		fTouchYRange(other.fTouchYRange),
-		fTouchXSize(other.fTouchXSize),
-		fTouchYSize(other.fTouchYSize),
-		fTouchOrientation(other.fTouchOrientation),
-		fTouchSlots(other.fTouchSlots)
-{
-	fHardwareSpecs = other.fHardwareSpecs;
-}
 
 
 MxtDevice::~MxtDevice()
 {
-	_StopPolling();
+	_StopWorker();
+	if (fSemaphore >= 0)
+		delete_sem(fSemaphore);
 	free(fPublishPath);
 }
 
 
 // ----------------------------------------------------------------#
-// Poller thread — simple loop: read T5, signal condvar
+// Worker thread — ping-pong with caller via semaphore
 // ----------------------------------------------------------------
 
 void
-MxtDevice::_StartPolling()
+MxtDevice::_StartWorker()
 {
-	fPollThread = spawn_kernel_thread(_PollThread, "mxt_poll",
+	fWorkerThread = spawn_kernel_thread(_WorkerThread, "mxt_worker",
 		B_NORMAL_PRIORITY, this);
-	resume_thread(fPollThread);
-	TRACE("Poll thread started (ID %" B_PRId32 ")\n", fPollThread);
+	resume_thread(fWorkerThread);
+	TRACE("Worker thread started (ID %" B_PRId32 ")\n", fWorkerThread);
 }
 
 
 void
-MxtDevice::_StopPolling()
+MxtDevice::_StopWorker()
 {
-	if (fPollThread > B_ERROR) {
-		wait_for_thread(fPollThread, NULL);
-		fPollThread = B_ERROR;
+	if (fWorkerThread >= 0) {
+		wait_for_thread(fWorkerThread, NULL);
+		fWorkerThread = -1;
 	}
-	TRACE("Poll thread stopped\n");
+	TRACE("Worker thread stopped\n");
 }
 
 
 int32
-MxtDevice::_PollThread(void* cookie)
+MxtDevice::_WorkerThread(void* cookie)
 {
 	MxtDevice* device = (MxtDevice*)cookie;
 	if (device == NULL)
@@ -152,29 +134,36 @@ MxtDevice::_PollThread(void* cookie)
 	size_t msgSize = MIN(device->fT5MsgSize, sizeof(msgBuffer));
 
 	while (!device->fRemoved) {
-		status_t status = device->_FetchBuffer(
-			(uint8*)&device->fT5Address, 2, msgBuffer, msgSize);
-		if (status != B_OK) {
-			snooze(1000);	// 1ms retry
-			continue;
+		// Acquire the semaphore — only the worker can write when it has the ball
+		acquire_sem(device->fSemaphore);
+
+		// maXTouch I2C addresses are big-endian per spec Section 4.1
+		uint16 beAddr = B_HOST_TO_BENDIAN_INT16(device->fT5Address);
+		uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
+		status_t status = device->_FetchBuffer(cmd, sizeof(cmd), msgBuffer, msgSize);
+		if (status == B_OK) {
+			uint8 reportID = msgBuffer[0];
+			if (reportID != MXT_REPORT_ID_INVALID) {
+				// Only log when data changes — catches touches, not heartbeats
+				bool changed = memcmp(msgBuffer, device->fLastReportBytes, 5) != 0;
+				if (changed) {
+					TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
+						reportID, msgBuffer[0], msgBuffer[1], msgBuffer[2],
+						msgBuffer[3], msgBuffer[4]);
+					memcpy(device->fLastReportBytes, msgBuffer, 5);
+				}
+				device->fCurrentReportLength = (int)MIN(msgSize, sizeof(device->fCurrentReport));
+				memcpy(device->fCurrentReport, msgBuffer, device->fCurrentReportLength);
+				device->fReportStatus = B_OK;
+			} else {
+				snooze(1000); // no valid report, retry after short delay
+			}
+		} else {
+			snooze(1000); // I2C failure, retry after short delay
 		}
 
-		uint8 reportID = msgBuffer[0];
-		if (reportID == MXT_REPORT_ID_INVALID) {
-			snooze(1000);	// 1ms retry
-			continue;
-		}
-
-		TRACE("Poll: reportID=0x%02x, len=%ld\n",
-			reportID, (long)msgSize);
-
-		// Store message — only one writer (poller thread)
-		device->fCurrentReportLength = MIN(msgSize, sizeof(device->fCurrentReport));
-		memcpy(device->fCurrentReport, msgBuffer, device->fCurrentReportLength);
-		device->fReportStatus = B_OK;
-
-		// Wake up control thread — NotifyAll is safe from any thread
-		device->fConditionVariable.NotifyAll();
+		// Release the semaphore — caller can now read and pass the ball back
+		release_sem(device->fSemaphore);
 	}
 
 	return B_OK;
@@ -240,7 +229,6 @@ MxtDevice::Control(uint32 op, void* buffer, size_t length)
 					return B_BAD_ADDRESS;
 				}
 
-				TRACE("Returning MS_READ_TOUCHPAD: %s\n", strerror(result));
 				return result;
 			}
 		}
@@ -276,27 +264,21 @@ MxtDevice::Removed()
 status_t
 MxtDevice::_WaitForReport(bigtime_t timeout)
 {
-	CALLED();
-	while (atomic_get(&fBusyCount) != 0)
-		snooze(1000);
-
-	ConditionVariableEntry conditionVariableEntry;
-	fConditionVariable.Add(&conditionVariableEntry);
-
-	TRACE("Starting report wait (timeout=%ld us)\n", (long)timeout);
-	status_t result = conditionVariableEntry.Wait(B_RELATIVE_TIMEOUT, timeout);
+	// Acquire the semaphore — only the caller can read when it has the ball.
+	// Blocks until worker writes data or times out (for timeout support).
+	status_t result = acquire_sem_etc(fSemaphore, 1, B_CAN_INTERRUPT, timeout);
 
 	if (result != B_OK) {
-		// Timed out or interrupted
-		if (result == B_TIMED_OUT)
-			TRACE("Wait timed out\n");
+		// Timed out or interrupted — caller didn't get the ball
+		TRACE("Wait returned: %s\n", strerror(result));
 		return result;
 	}
 
-	if (fReportStatus != B_OK)
+	if (fReportStatus != B_OK) {
+		release_sem(fSemaphore);
 		return fReportStatus;
+	}
 
-	atomic_add(&fBusyCount, 1);
 	return B_OK;
 }
 
@@ -305,7 +287,6 @@ status_t
 MxtDevice::_ReadAndParseReport(touchpad_movement* info, bigtime_t timeout,
 	int& zeroReportCount)
 {
-	CALLED();
 	status_t result = _WaitForReport(timeout);
 	if (result != B_OK) {
 		if (IsRemoved()) {
@@ -326,15 +307,15 @@ MxtDevice::_ReadAndParseReport(touchpad_movement* info, bigtime_t timeout,
 		return B_BUSY;
 	}
 
-	if (fCurrentReportLength == 0 && ++zeroReportCount < 3) {
-		atomic_add(&fBusyCount, -1);
-		return B_BUSY;
-	}
-
+	// Copy report into local buffer — caller owns the ball, worker can't
+	// write until we release. Safe single-reader model.
 	uint8 reportCopy[MXT_MSG_SIZE];
 	memset(reportCopy, 0, MXT_MSG_SIZE);
 	memcpy(reportCopy, fCurrentReport, MIN(MXT_MSG_SIZE, fCurrentReportLength));
-	atomic_add(&fBusyCount, -1);
+
+	// Release the semaphore — worker can now write fresh data and pass
+	// the ball back for the next call.
+	release_sem(fSemaphore);
 
 	memset(info, 0, sizeof(*info));
 
@@ -385,7 +366,8 @@ status_t
 MxtDevice::_FetchBuffer(uint8* cmd, size_t cmdLength, void* buffer,
 	size_t bufferLength)
 {
-	return _ExecCommand(I2C_OP_READ_STOP, cmd, cmdLength, buffer, bufferLength);
+	return _ExecCommand(I2C_OP_READ_STOP, cmd, cmdLength, buffer,
+		bufferLength);
 }
 
 
@@ -424,7 +406,8 @@ MxtDevice::_ParseObjectTable()
 	CALLED();
 
 	// Read number of objects from info block (offset 6, address 0x0006)
-	uint8 cmd[2] = { 0x06, 0x00 };
+	// maXTouch I2C addresses are big-endian per spec Section 4.1
+	uint8 cmd[2] = { 0x00, 0x06 };
 	uint8 data[1];
 	status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
 	if (status != B_OK) {
@@ -436,8 +419,8 @@ MxtDevice::_ParseObjectTable()
 	size_t tableSize = numObjects * 6;
 
 	// Read the full object table (starts at address 0x0007)
-	cmd[0] = 0x07;
-	cmd[1] = 0x00;
+	cmd[0] = 0x00;
+	cmd[1] = 0x07;
 
 	uint8* tableData = new(std::nothrow) uint8[tableSize];
 	if (tableData == NULL)
@@ -477,19 +460,21 @@ MxtDevice::_ParseObjectTable()
 	const mxt_object_entry* t9 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T9);
 	if (t9) {
 		fHasT9 = true;
+		fT9Address = t9->startAddress;
 		fT9ReportIDMin = t9->startAddress + 1;
 		fT9ReportIDMax = fT9ReportIDMin + t9->numReportIDs - 1;
 		TRACE("T9 (Multi-Touch): addr=0x%04x, reportIDs=%u-%u\n",
-			t9->startAddress, fT9ReportIDMin, fT9ReportIDMax);
+			fT9Address, fT9ReportIDMin, fT9ReportIDMax);
 	}
 
 	const mxt_object_entry* t100 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T100);
 	if (t100) {
 		fHasT100 = true;
+		fT100Address = t100->startAddress;
 		fT100ReportIDMin = t100->startAddress + 1;
 		fT100ReportIDMax = fT100ReportIDMin + t100->numReportIDs - 1;
 		TRACE("T100 (Multi-Touch): addr=0x%04x, reportIDs=%u-%u\n",
-			t100->startAddress, fT100ReportIDMin, fT100ReportIDMax);
+			fT100Address, fT100ReportIDMin, fT100ReportIDMax);
 	}
 
 	const mxt_object_entry* t18 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T18);
@@ -520,7 +505,9 @@ MxtDevice::_CheckBootloaderState()
 
 	// T6 Status field is at offset 1 within the object data.
 	uint16 addr = fT6Address + 1;
-	uint8 cmd[2] = { (uint8)(addr & 0xff), (uint8)(addr >> 8) };
+	// maXTouch I2C addresses are big-endian per spec Section 4.1
+	uint16 beAddr = B_HOST_TO_BENDIAN_INT16(addr);
+	uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
 	uint8 data[1];
 
 	status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
@@ -552,7 +539,9 @@ MxtDevice::_InitializePowerConfig()
 		return B_ERROR;
 	}
 
-	uint8 cmd[2] = { (uint8)(fT7Address & 0xff), (uint8)(fT7Address >> 8) };
+	// maXTouch I2C addresses are big-endian per spec Section 4.1
+	uint16 beAddr = B_HOST_TO_BENDIAN_INT16(fT7Address);
+	uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
 	uint8 data[2];
 
 	status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
@@ -572,8 +561,8 @@ MxtDevice::_InitializePowerConfig()
 	}
 
 	uint8 writeCmd[4] = {
-		(uint8)(fT7Address & 0xff),
-		(uint8)(fT7Address >> 8),
+		(uint8)(beAddr >> 8),
+		(uint8)beAddr,
 		fT7Idle,
 		fT7Active
 	};
@@ -595,39 +584,46 @@ MxtDevice::_ReadTouchResolution()
 {
 	CALLED();
 
-	if (fHasT100) {
-		uint8 cmd[2] = {
-			(uint8)((fT100ReportIDMin + 13) & 0xff),
-			(uint8)((fT100ReportIDMin + 13) >> 8)
-		};
-		uint8 data[2];
-
-		status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
-		if (status == B_OK) {
-			fTouchXRange = data[0] | (data[1] << 8);
-			TRACE("T100 X Range: %u\n", fTouchXRange);
-		}
-
-		cmd[0] = (uint8)((fT100ReportIDMin + 24) & 0xff);
-		cmd[1] = (uint8)((fT100ReportIDMin + 24) >> 8);
-		status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
-		if (status == B_OK) {
-			fTouchYRange = data[0] | (data[1] << 8);
-			TRACE("T100 Y Range: %u\n", fTouchYRange);
-		}
-	} else if (fHasT9) {
-		uint8 cmd[2] = {
-			(uint8)((fT9ReportIDMin + 18) & 0xff),
-			(uint8)((fT9ReportIDMin + 18) >> 8)
-		};
+	if (fHasT9) {
+		// T9 object: X Range at offset 6, Y Range at offset 7
+		uint16 addr = fT9Address + 6;
+		// maXTouch I2C addresses are big-endian per spec Section 4.1
+		uint16 beAddr = B_HOST_TO_BENDIAN_INT16(addr);
+		uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
 		uint8 data[4];
 
 		status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
 		if (status == B_OK) {
-			fTouchXRange = data[0] | (data[1] << 8);
-			fTouchYRange = data[2] | (data[3] << 8);
+			fTouchXRange = B_BENDIAN_TO_HOST_INT16(
+				(uint16)(data[0] | (data[1] << 8)));
+			fTouchYRange = B_BENDIAN_TO_HOST_INT16(
+				(uint16)(data[2] | (data[3] << 8)));
 			TRACE("T9 X Range: %u, Y Range: %u\n",
 				fTouchXRange, fTouchYRange);
+		}
+	} else if (fHasT100) {
+		// T100 object: X Range at offset 13, Y Range at offset 24
+		uint16 addr = fT100Address + 13;
+		uint16 beAddr = B_HOST_TO_BENDIAN_INT16(addr);
+		uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
+		uint8 data[2];
+
+		status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+		if (status == B_OK) {
+			fTouchXRange = B_BENDIAN_TO_HOST_INT16(
+				(uint16)(data[0] | (data[1] << 8)));
+			TRACE("T100 X Range: %u\n", fTouchXRange);
+		}
+
+		addr = fT100Address + 24;
+		beAddr = B_HOST_TO_BENDIAN_INT16(addr);
+		cmd[0] = (uint8)(beAddr >> 8);
+		cmd[1] = (uint8)beAddr;
+		status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+		if (status == B_OK) {
+			fTouchYRange = B_BENDIAN_TO_HOST_INT16(
+				(uint16)(data[0] | (data[1] << 8)));
+			TRACE("T100 Y Range: %u\n", fTouchYRange);
 		}
 	}
 
@@ -650,31 +646,6 @@ MxtDevice::_ReadMessage(uint8* buffer, size_t length)
 }
 
 
-void
-MxtDevice::_ProcessMessages()
-{
-	uint8 msgBuffer[64];
-	size_t msgSize = MIN(fT5MsgSize, sizeof(msgBuffer));
-
-	while (true) {
-		status_t status = _ReadMessage(msgBuffer, msgSize);
-		if (status != B_OK)
-			break;
-
-		uint8 reportID = msgBuffer[0];
-		if (reportID == MXT_REPORT_ID_INVALID)
-			break;
-
-		TRACE("Processing message: reportID=0x%02x\n", reportID);
-
-		fCurrentReportLength = MIN(msgSize, sizeof(fCurrentReport));
-		memcpy(fCurrentReport, msgBuffer, fCurrentReportLength);
-
-		fConditionVariable.NotifyAll();
-	}
-}
-
-
 status_t
 MxtDevice::_ApplyDefaultConfig()
 {
@@ -687,10 +658,20 @@ MxtDevice::_ApplyDefaultConfig()
 
 	for (size_t i = 0; i < gMxtConfigEntryCount; i++) {
 		const ConfigEntry& entry = gMxtConfigEntries[i];
-		TRACE("Config: objectID=0x%04x, addr=0x%04x, len=%" B_PRIuSIZE "\n",
+		TRACE("Config: objectID=0x%04x, instance=0x%04x, len=%" B_PRIuSIZE "\n",
 			entry.objectID, entry.startAddr, entry.payloadSize);
 
-		uint16 addr = entry.startAddr;
+		// Look up the object in the object table to get its base address.
+		// The "startAddr" field is an instance offset, not an absolute device
+		// address. Per spec: device_addr = object.start_address + offset.
+		const mxt_object_entry* obj = fObjectTable.FindObject(entry.objectID);
+		if (obj == NULL) {
+			ERROR("config entry 0x%04x: object not found in table\n",
+				entry.objectID);
+			continue;
+		}
+
+		uint16 deviceAddr = obj->startAddress + entry.startAddr;
 		size_t offset = 0;
 		while (offset < entry.payloadSize) {
 			size_t chunkSize = MIN(entry.payloadSize - offset,
@@ -698,8 +679,9 @@ MxtDevice::_ApplyDefaultConfig()
 			size_t cmdSize = 2 + chunkSize;
 			uint8 cmd[32];
 
-			cmd[0] = (uint8)(addr >> 8);
-			cmd[1] = (uint8)(addr & 0xff);
+			uint16 beAddr = B_HOST_TO_BENDIAN_INT16(deviceAddr);
+			cmd[0] = (uint8)(beAddr >> 8);
+			cmd[1] = (uint8)beAddr;
 			memcpy(cmd + 2, entry.payload + offset, chunkSize);
 
 			status_t status = _ExecCommand(I2C_OP_WRITE_STOP, cmd, cmdSize,
@@ -707,14 +689,14 @@ MxtDevice::_ApplyDefaultConfig()
 			if (status != B_OK) {
 				ERROR("failed to write config entry 0x%04x at "
 					"0x%04x+%zu: %s\n",
-					entry.objectID, addr, offset, strerror(status));
+					entry.objectID, deviceAddr, offset, strerror(status));
 				break;
 			}
 
 			TRACE("Config entry 0x%04x written to 0x%04x+%zu (%zu bytes)\n",
-				entry.objectID, addr, offset, chunkSize);
+				entry.objectID, deviceAddr, offset, chunkSize);
 			offset += chunkSize;
-			addr += (uint16)chunkSize;
+			deviceAddr += (uint16)chunkSize;
 		}
 	}
 
@@ -751,9 +733,10 @@ MxtDevice::Initialize()
 	if (status != B_OK) {
 		ERROR("device in bootloader mode, attempting unlock\n");
 
+		uint16 beAddr = B_HOST_TO_BENDIAN_INT16(fT6Address);
 		uint8 unlockCmd[] = {
-			(uint8)(fT6Address & 0xff),
-			(uint8)(fT6Address >> 8),
+			(uint8)(beAddr >> 8),
+			(uint8)beAddr,
 			MXT_BOOTLOADER_UNLOCK_1,
 			MXT_BOOTLOADER_UNLOCK_2
 		};
@@ -768,8 +751,8 @@ MxtDevice::Initialize()
 		snooze(50000);
 
 		uint8 resetCmd[] = {
-			(uint8)(fT6Address & 0xff),
-			(uint8)(fT6Address >> 8),
+			(uint8)(beAddr >> 8),
+			(uint8)beAddr,
 			MXT_BOOTLOADER_RESET,
 			0x01
 		};
@@ -816,6 +799,47 @@ MxtDevice::Initialize()
 		return status;
 	}
 
+	// Backup config to NVM (spec Section 10.2 step 6)
+	TRACE("Backing up config to NVM...\n");
+	uint16 beT6Addr = B_HOST_TO_BENDIAN_INT16(fT6Address);
+	uint8 backupCmd[] = {
+		(uint8)(beT6Addr >> 8),
+		(uint8)beT6Addr,
+		0x55 // T6 BackupNV command
+	};
+	status = _ExecCommand(I2C_OP_WRITE_STOP, backupCmd, sizeof(backupCmd),
+		NULL, 0);
+	if (status != B_OK) {
+		ERROR("failed to backup config\n");
+		return status;
+	}
+
+	// Soft reset — required per spec Section 10.2 step 7 for config to take effect
+	TRACE("Sending soft reset...\n");
+	uint8 resetCmd[] = {
+		(uint8)(beT6Addr >> 8),
+		(uint8)beT6Addr,
+		MXT_T6_CMD_SOFT_RESET
+	};
+	status = _ExecCommand(I2C_OP_WRITE_STOP, resetCmd, sizeof(resetCmd),
+		NULL, 0);
+	if (status != B_OK) {
+		ERROR("failed to send soft reset\n");
+		return status;
+	}
+
+	// Wait for RESET status bit to clear (spec: wait up to 100ms)
+	for (int i = 0; i < 100; i++) {
+		uint8 cmd[2] = { (uint8)(beT6Addr >> 8), (uint8)beT6Addr };
+		uint8 data[1];
+		status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+		if (status == B_OK && !(data[0] & 0x01)) // RESET bit is clear
+			break;
+		snooze(1000); // 1ms
+	}
+
+	TRACE("Soft reset complete\n");
+
 	status = _ReadTouchResolution();
 	if (status == B_OK) {
 		fHardwareSpecs.areaEndX = fTouchXRange;
@@ -823,8 +847,8 @@ MxtDevice::Initialize()
 		TRACE("Touchpad dimensions: %dx%d\n", fTouchXRange, fTouchYRange);
 	}
 
-	// Start poller thread — it will read T5 and signal condvar
-	_StartPolling();
+	// Start worker thread — it will read T5 and signal condvar
+	_StartWorker();
 
 	TRACE("Initialization sequence complete\n");
 	return B_OK;

@@ -113,5 +113,6 @@ const ConfigEntry gMxtConfigEntries[] = {
 		 0x00, 0x00, 0x00, 0x00}},
 };
 
-// Count deduced from array size at compile time
-const size_t gMxtConfigEntryCount = array_count(gMxtConfigEntries);
+// Count deduced from array size at compile time (sizeof is more reliable than
+// template in kernel mode — avoids the compiler treating it as uninitialized)
+const size_t gMxtConfigEntryCount = sizeof(gMxtConfigEntries) / sizeof(gMxtConfigEntries[0]);
