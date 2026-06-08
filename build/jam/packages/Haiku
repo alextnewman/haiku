@@ -147,6 +147,7 @@ AddNewDriversToPackage network :
 AddNewDriversToPackage input :
 	hyperv_hid@x86,x86_64
 	i2c_elan
+	i2c_atmel_mxt
 	virtio_input
 	;
 AddNewDriversToPackage display :
