@@ -38,6 +38,7 @@ typedef struct {
 // CRC-24 context
 typedef struct {
 	uint32	crc;
+	uint32	bytesProcessed;	// tracks pair alignment for spec Section 10.3
 } mxt_crc24_context;
 
 

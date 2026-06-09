@@ -11,7 +11,6 @@
 #include "MxtConfig.h"
 #include "MxtDevice.h"
 
-#include <ByteOrder.h>
 #include <kernel.h>
 
 #include <stdlib.h>
@@ -137,10 +136,10 @@ MxtDevice::_WorkerThread(void* cookie)
 		// Acquire the semaphore — only the worker can write when it has the ball
 		acquire_sem(device->fSemaphore);
 
-		// maXTouch I2C addresses are big-endian per spec Section 4.1
-		uint16 beAddr = B_HOST_TO_BENDIAN_INT16(device->fT5Address);
-		uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
-		status_t status = device->_FetchBuffer(cmd, sizeof(cmd), msgBuffer, msgSize);
+		uint8 addr[2];
+		device->_EncodeAddr(device->fT5Address, addr);
+		status_t status = device->_FetchBuffer(addr, sizeof(addr), msgBuffer,
+			msgSize);
 		if (status == B_OK) {
 			uint8 reportID = msgBuffer[0];
 			if (reportID != MXT_REPORT_ID_INVALID) {
@@ -372,6 +371,18 @@ MxtDevice::_FetchBuffer(uint8* cmd, size_t cmdLength, void* buffer,
 
 
 // ----------------------------------------------------------------#
+// I2C wire helpers (spec Section 4.1 — all addresses big-endian)
+// ----------------------------------------------------------------
+
+void
+MxtDevice::_EncodeAddr(uint16 addr, uint8* out)
+{
+	out[0] = addr >> 8;		// high byte first (big-endian on wire)
+	out[1] = addr & 0xff;
+}
+
+
+// ----------------------------------------------------------------#
 // OBP-specific operations
 // ----------------------------------------------------------------
 
@@ -505,12 +516,12 @@ MxtDevice::_CheckBootloaderState()
 
 	// T6 Status field is at offset 1 within the object data.
 	uint16 addr = fT6Address + 1;
-	// maXTouch I2C addresses are big-endian per spec Section 4.1
-	uint16 beAddr = B_HOST_TO_BENDIAN_INT16(addr);
-	uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
+	uint8 encoded[2];
+	_EncodeAddr(addr, encoded);
 	uint8 data[1];
 
-	status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+	status_t status = _FetchBuffer(encoded, sizeof(encoded), data,
+		sizeof(data));
 	if (status != B_OK) {
 		ERROR("failed to read T6 status\n");
 		return status;
@@ -539,12 +550,12 @@ MxtDevice::_InitializePowerConfig()
 		return B_ERROR;
 	}
 
-	// maXTouch I2C addresses are big-endian per spec Section 4.1
-	uint16 beAddr = B_HOST_TO_BENDIAN_INT16(fT7Address);
-	uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
+	uint8 encoded[2];
+	_EncodeAddr(fT7Address, encoded);
 	uint8 data[2];
 
-	status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+	status_t status = _FetchBuffer(encoded, sizeof(encoded), data,
+		sizeof(data));
 	if (status != B_OK) {
 		ERROR("failed to read T7 config\n");
 		return status;
@@ -560,12 +571,7 @@ MxtDevice::_InitializePowerConfig()
 		fT7Active = MXT_DEFAULT_T7_ACTIVE;
 	}
 
-	uint8 writeCmd[4] = {
-		(uint8)(beAddr >> 8),
-		(uint8)beAddr,
-		fT7Idle,
-		fT7Active
-	};
+	uint8 writeCmd[4] = { encoded[0], encoded[1], fT7Idle, fT7Active };
 
 	status = _ExecCommand(I2C_OP_WRITE_STOP, writeCmd, sizeof(writeCmd),
 		NULL, 0);
@@ -586,43 +592,35 @@ MxtDevice::_ReadTouchResolution()
 
 	if (fHasT9) {
 		// T9 object: X Range at offset 6, Y Range at offset 7
-		uint16 addr = fT9Address + 6;
-		// maXTouch I2C addresses are big-endian per spec Section 4.1
-		uint16 beAddr = B_HOST_TO_BENDIAN_INT16(addr);
-		uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
+		uint8 encoded[2];
+		_EncodeAddr(fT9Address + 6, encoded);
 		uint8 data[4];
 
-		status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+		status_t status = _FetchBuffer(encoded, sizeof(encoded), data,
+			sizeof(data));
 		if (status == B_OK) {
-			fTouchXRange = B_BENDIAN_TO_HOST_INT16(
-				(uint16)(data[0] | (data[1] << 8)));
-			fTouchYRange = B_BENDIAN_TO_HOST_INT16(
-				(uint16)(data[2] | (data[3] << 8)));
+			fTouchXRange = (data[0] << 8) | data[1];
+			fTouchYRange = (data[2] << 8) | data[3];
 			TRACE("T9 X Range: %u, Y Range: %u\n",
 				fTouchXRange, fTouchYRange);
 		}
 	} else if (fHasT100) {
 		// T100 object: X Range at offset 13, Y Range at offset 24
-		uint16 addr = fT100Address + 13;
-		uint16 beAddr = B_HOST_TO_BENDIAN_INT16(addr);
-		uint8 cmd[2] = { (uint8)(beAddr >> 8), (uint8)beAddr };
+		uint8 encoded[2];
+		_EncodeAddr(fT100Address + 13, encoded);
 		uint8 data[2];
 
-		status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+		status_t status = _FetchBuffer(encoded, sizeof(encoded), data,
+			sizeof(data));
 		if (status == B_OK) {
-			fTouchXRange = B_BENDIAN_TO_HOST_INT16(
-				(uint16)(data[0] | (data[1] << 8)));
+			fTouchXRange = (data[0] << 8) | data[1];
 			TRACE("T100 X Range: %u\n", fTouchXRange);
 		}
 
-		addr = fT100Address + 24;
-		beAddr = B_HOST_TO_BENDIAN_INT16(addr);
-		cmd[0] = (uint8)(beAddr >> 8);
-		cmd[1] = (uint8)beAddr;
-		status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+		_EncodeAddr(fT100Address + 24, encoded);
+		status = _FetchBuffer(encoded, sizeof(encoded), data, sizeof(data));
 		if (status == B_OK) {
-			fTouchYRange = B_BENDIAN_TO_HOST_INT16(
-				(uint16)(data[0] | (data[1] << 8)));
+			fTouchYRange = (data[0] << 8) | data[1];
 			TRACE("T100 Y Range: %u\n", fTouchYRange);
 		}
 	}
@@ -637,12 +635,10 @@ MxtDevice::_ReadMessage(uint8* buffer, size_t length)
 	if (fT5Address == 0 || fT5MsgSize == 0)
 		return B_ERROR;
 
-	uint8 cmd[2] = {
-		(uint8)(fT5Address & 0xff),
-		(uint8)(fT5Address >> 8)
-	};
+	uint8 addr[2];
+	_EncodeAddr(fT5Address, addr);
 
-	return _FetchBuffer(cmd, sizeof(cmd), buffer, length);
+	return _FetchBuffer(addr, sizeof(addr), buffer, length);
 }
 
 
@@ -679,9 +675,10 @@ MxtDevice::_ApplyDefaultConfig()
 			size_t cmdSize = 2 + chunkSize;
 			uint8 cmd[32];
 
-			uint16 beAddr = B_HOST_TO_BENDIAN_INT16(deviceAddr);
-			cmd[0] = (uint8)(beAddr >> 8);
-			cmd[1] = (uint8)beAddr;
+			uint8 encoded[2];
+			_EncodeAddr(deviceAddr, encoded);
+			cmd[0] = encoded[0];
+			cmd[1] = encoded[1];
 			memcpy(cmd + 2, entry.payload + offset, chunkSize);
 
 			status_t status = _ExecCommand(I2C_OP_WRITE_STOP, cmd, cmdSize,
@@ -727,19 +724,24 @@ MxtDevice::Initialize()
 		return status;
 	}
 
+	// Spec Section 9.7: when T44 is present, T5 must be at T44+1.
+	if (fT44Address != 0 && fT5Address == fObjectTable.GetStartAddress(
+			MXT_OBJECT_TYPE_T5)) {
+		fT5Address = fT44Address + 1;
+		TRACE("T44 present: adjusted T5 address to 0x%04x (T44+1)\n",
+			fT5Address);
+	}
+
 	TRACE("Skipping RESET# GPIO sequence (not implemented)\n");
 
 	status = _CheckBootloaderState();
 	if (status != B_OK) {
 		ERROR("device in bootloader mode, attempting unlock\n");
 
-		uint16 beAddr = B_HOST_TO_BENDIAN_INT16(fT6Address);
-		uint8 unlockCmd[] = {
-			(uint8)(beAddr >> 8),
-			(uint8)beAddr,
-			MXT_BOOTLOADER_UNLOCK_1,
-			MXT_BOOTLOADER_UNLOCK_2
-		};
+		uint8 encoded[2];
+		_EncodeAddr(fT6Address, encoded);
+		uint8 unlockCmd[] = { encoded[0], encoded[1], MXT_BOOTLOADER_UNLOCK_1,
+			MXT_BOOTLOADER_UNLOCK_2 };
 
 		status = _ExecCommand(I2C_OP_WRITE_STOP, unlockCmd, sizeof(unlockCmd),
 			NULL, 0);
@@ -750,12 +752,8 @@ MxtDevice::Initialize()
 
 		snooze(50000);
 
-		uint8 resetCmd[] = {
-			(uint8)(beAddr >> 8),
-			(uint8)beAddr,
-			MXT_BOOTLOADER_RESET,
-			0x01
-		};
+		uint8 resetCmd[] = { encoded[0], encoded[1], MXT_BOOTLOADER_RESET,
+			0x01 };
 
 		status = _ExecCommand(I2C_OP_WRITE_STOP, resetCmd, sizeof(resetCmd),
 			NULL, 0);
@@ -801,12 +799,9 @@ MxtDevice::Initialize()
 
 	// Backup config to NVM (spec Section 10.2 step 6)
 	TRACE("Backing up config to NVM...\n");
-	uint16 beT6Addr = B_HOST_TO_BENDIAN_INT16(fT6Address);
-	uint8 backupCmd[] = {
-		(uint8)(beT6Addr >> 8),
-		(uint8)beT6Addr,
-		0x55 // T6 BackupNV command
-	};
+	uint8 encoded[2];
+	_EncodeAddr(fT6Address, encoded);
+	uint8 backupCmd[] = { encoded[0], encoded[1], 0x55 }; // T6 BackupNV
 	status = _ExecCommand(I2C_OP_WRITE_STOP, backupCmd, sizeof(backupCmd),
 		NULL, 0);
 	if (status != B_OK) {
@@ -816,11 +811,7 @@ MxtDevice::Initialize()
 
 	// Soft reset — required per spec Section 10.2 step 7 for config to take effect
 	TRACE("Sending soft reset...\n");
-	uint8 resetCmd[] = {
-		(uint8)(beT6Addr >> 8),
-		(uint8)beT6Addr,
-		MXT_T6_CMD_SOFT_RESET
-	};
+	uint8 resetCmd[] = { encoded[0], encoded[1], MXT_T6_CMD_SOFT_RESET };
 	status = _ExecCommand(I2C_OP_WRITE_STOP, resetCmd, sizeof(resetCmd),
 		NULL, 0);
 	if (status != B_OK) {
@@ -830,9 +821,10 @@ MxtDevice::Initialize()
 
 	// Wait for RESET status bit to clear (spec: wait up to 100ms)
 	for (int i = 0; i < 100; i++) {
-		uint8 cmd[2] = { (uint8)(beT6Addr >> 8), (uint8)beT6Addr };
+		uint8 encoded[2];
+		_EncodeAddr(fT6Address, encoded);
 		uint8 data[1];
-		status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+		status = _FetchBuffer(encoded, sizeof(encoded), data, sizeof(data));
 		if (status == B_OK && !(data[0] & 0x01)) // RESET bit is clear
 			break;
 		snooze(1000); // 1ms

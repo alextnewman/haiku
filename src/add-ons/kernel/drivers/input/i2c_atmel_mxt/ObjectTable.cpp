@@ -210,23 +210,33 @@ ObjectTable::VerifyCRC(uint8* checksum, size_t length) const
 }
 
 
+static uint32
+_crc24_bytes(uint8* data, size_t length)
+{
+	// CRC-24 per spec Section 10.3: pair-based algorithm.
+	// Polynomial: 0x001B0001 (reflected form of Atmel's 0x80001B).
+	// Bytes are processed in pairs as big-endian words.
+	uint32 crc = 0;
+
+	for (size_t i = 0; i < length; i += 2) {
+		uint16 word = data[i];
+		if (i + 1 < length)
+			word |= data[i + 1] << 8;
+
+		crc = ((crc << 1) ^ word);
+		if (crc & 0x1000000)
+			crc ^= 0x001B0001;
+		crc &= 0xFFFFFF;
+	}
+
+	return crc;
+}
+
+
 uint32
 ObjectTable::_CRC24(uint8* data, size_t length) const
 {
-	// CRC-24 with polynomial 0x001B0001 (reflected form of 0x80001B)
-	uint32 crc = 0;
-
-	for (size_t i = 0; i < length; i++) {
-		crc ^= (uint32)data[i] << 16;
-		for (int bit = 0; bit < 8; bit++) {
-			if (crc & 0x800000)
-				crc = (crc << 1) ^ 0x1B0001;
-			else
-				crc <<= 1;
-		}
-	}
-
-	return crc & 0xFFFFFF;
+	return _crc24_bytes(data, length);
 }
 
 
@@ -238,6 +248,7 @@ mxt_crc24_init(mxt_crc24_context* context)
 		return B_BAD_DATA;
 
 	context->crc = 0;
+	context->bytesProcessed = 0;
 	return B_OK;
 }
 
@@ -248,12 +259,21 @@ mxt_crc24_update(mxt_crc24_context* context, uint8 byte)
 	if (context == NULL)
 		return B_BAD_DATA;
 
-	context->crc ^= (uint32)byte << 16;
-	for (int bit = 0; bit < 8; bit++) {
-		if (context->crc & 0x800000)
-			context->crc = (context->crc << 1) ^ 0x1B0001;
-		else
-			context->crc <<= 1;
+	context->bytesProcessed++;
+
+	// Process bytes in pairs per spec Section 10.3.
+	// First byte of pair: accumulate into crc high byte.
+	// Second byte of pair: complete word and process.
+	if (context->bytesProcessed & 1) {
+		// Odd position — first byte of pair, store in high byte.
+		context->crc ^= (uint32)byte << 16;
+	} else {
+		// Even position — second byte, complete word and process.
+		uint16 word = ((context->crc >> 16) & 0xff) | (byte << 8);
+		context->crc = ((context->crc << 1) ^ word);
+		if (context->crc & 0x1000000)
+			context->crc ^= 0x001B0001;
+		context->crc &= 0xFFFFFF;
 	}
 
 	return B_OK;
@@ -266,24 +286,21 @@ mxt_crc24_finish(mxt_crc24_context* context)
 	if (context == NULL)
 		return 0;
 
-	return context->crc & 0xFFFFFF;
+	// If odd byte count, the pending first byte was zero-padded (spec 10.3).
+	if (context->bytesProcessed & 1) {
+		uint16 word = (context->crc >> 16) & 0xff;
+		context->crc = ((context->crc << 1) ^ word);
+		if (context->crc & 0x1000000)
+			context->crc ^= 0x001B0001;
+		context->crc &= 0xFFFFFF;
+	}
+
+	return context->crc;
 }
 
 
 uint32
 mxt_crc24_compute(uint8* data, size_t length)
 {
-	uint32 crc = 0;
-
-	for (size_t i = 0; i < length; i++) {
-		crc ^= (uint32)data[i] << 16;
-		for (int bit = 0; bit < 8; bit++) {
-			if (crc & 0x800000)
-				crc = (crc << 1) ^ 0x1B0001;
-			else
-				crc <<= 1;
-		}
-	}
-
-	return crc & 0xFFFFFF;
+	return _crc24_bytes(data, length);
 }

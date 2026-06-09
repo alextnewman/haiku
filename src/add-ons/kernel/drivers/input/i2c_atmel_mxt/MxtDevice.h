@@ -97,6 +97,11 @@ private:
 			status_t				_ReadMessage(uint8* buffer, size_t length);
 			status_t				_ApplyDefaultConfig();
 
+			// I2C wire helpers — all multi-byte addresses are big-endian on the
+			// wire (spec Section 4.1). These keep every callsite clean and audit-
+			// able; no manual byte-shuffling should appear elsewhere.
+			void					_EncodeAddr(uint16 addr, uint8* out);
+
 			// Worker thread — reads T5 in a loop, ping-pong with caller via semaphore
 			static int32			_WorkerThread(void* cookie);
 			void				_StartWorker();
