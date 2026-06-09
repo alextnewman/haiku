@@ -9,23 +9,8 @@
 #include "Driver.h"
 #include "ObjectTable.h"
 
-#include <ByteOrder.h>
-
 #include <new>
-#include <stdio.h>
 #include <string.h>
-
-
-// Embedded default configuration values for WINKY touchpad
-// These are written to T7 (Power Configuration) and other objects during init
-static const struct {
-	uint32	address;
-	uint8	value;
-} sDefaultConfig[] = {
-	// T7 Power Configuration: Idle timeout, Active scan multiplier
-	{ 0x00070000, 100 },	// T7 Idle (offset 0) - default from spec
-	{ 0x00070001, 20 },	// T7 Active (offset 1) - default from spec
-};
 
 
 ObjectTable::ObjectTable()
@@ -44,8 +29,6 @@ ObjectTable::~ObjectTable()
 status_t
 ObjectTable::Initialize(uint8* data, size_t length)
 {
-	CALLED();
-
 	if (data == NULL || length < 6) {
 		ERROR("invalid object table data: data=%p, length=%zu\n", data, length);
 		return B_BAD_DATA;
@@ -66,8 +49,6 @@ ObjectTable::Initialize(uint8* data, size_t length)
 status_t
 ObjectTable::_ParseEntries(uint8* data, size_t length)
 {
-	CALLED();
-
 	if (length % 6 != 0) {
 		ERROR("object table length %zu is not a multiple of 6\n", length);
 		return B_BAD_DATA;
@@ -185,8 +166,6 @@ ObjectTable::CalculateMemorySize() const
 status_t
 ObjectTable::VerifyCRC(uint8* checksum, size_t length) const
 {
-	CALLED();
-
 	if (checksum == NULL || length < 3) {
 		ERROR("invalid checksum data\n");
 		return B_BAD_DATA;

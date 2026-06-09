@@ -148,8 +148,6 @@ i2c_atmel_mxt_free(void* _cookie)
 static float
 i2c_atmel_mxt_support(device_node* parent)
 {
-	CALLED();
-
 	// Make sure parent is really the I2C bus manager
 	const char* bus;
 	if (sDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false))
@@ -191,8 +189,6 @@ i2c_atmel_mxt_support(device_node* parent)
 static status_t
 i2c_atmel_mxt_register_device(device_node* node)
 {
-	CALLED();
-
 	device_attr attrs[] = {
 		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE,
 			{ .string = "Atmel maXTouch Touchpad" }},
@@ -207,8 +203,6 @@ i2c_atmel_mxt_register_device(device_node* node)
 static status_t
 i2c_atmel_mxt_init_driver(device_node* node, void** driverCookie)
 {
-	CALLED();
-
 	device_node* parent;
 	i2c_device_interface* i2c;
 	i2c_device i2cCookie;
@@ -240,7 +234,6 @@ i2c_atmel_mxt_init_driver(device_node* node, void** driverCookie)
 static void
 i2c_atmel_mxt_uninit_driver(void* driverCookie)
 {
-	CALLED();
 	MxtDevice* device = (MxtDevice*)driverCookie;
 	delete device;
 }
@@ -249,7 +242,6 @@ i2c_atmel_mxt_uninit_driver(void* driverCookie)
 static status_t
 i2c_atmel_mxt_register_child_devices(void* cookie)
 {
-	CALLED();
 	MxtDevice* device = (MxtDevice*)cookie;
 	if (device == NULL)
 		return B_OK;

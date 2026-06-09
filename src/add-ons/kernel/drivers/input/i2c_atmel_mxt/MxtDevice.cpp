@@ -14,7 +14,6 @@
 #include <kernel.h>
 
 #include <stdlib.h>
-#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <new>
@@ -365,8 +364,26 @@ status_t
 MxtDevice::_FetchBuffer(uint8* cmd, size_t cmdLength, void* buffer,
 	size_t bufferLength)
 {
-	return _ExecCommand(I2C_OP_READ_STOP, cmd, cmdLength, buffer,
+	if (bufferLength == 0)
+		return B_BAD_VALUE;
+
+	// BayTrail I2C controllers need a small delay between consecutive
+	// transactions to ensure the device is ready for the next operation.
+	snooze(100);
+
+	status_t status = _ExecCommand(I2C_OP_READ_STOP, cmd, cmdLength, buffer,
 		bufferLength);
+	if (status != B_OK)
+		return status;
+
+	// Log single-byte reads so we can distinguish "device returned 0" from
+	// "device didn't respond at all."
+	if (bufferLength == 1) {
+		TRACE("_FetchBuffer addr 0x%02x%02x: read byte=0x%02x\n",
+			cmd[0], cmd[1], static_cast<uint8*>(buffer)[0]);
+	}
+
+	return B_OK;
 }
 
 
@@ -377,8 +394,12 @@ MxtDevice::_FetchBuffer(uint8* cmd, size_t cmdLength, void* buffer,
 void
 MxtDevice::_EncodeAddr(uint16 addr, uint8* out)
 {
-	out[0] = addr >> 8;		// high byte first (big-endian on wire)
-	out[1] = addr & 0xff;
+	// NOTE: The Windows ChromeOS touchpad driver sends address bytes as
+	// {low, high} (LE order). If this doesn't work, try BE order instead.
+	// The Haiku pch_i2c controller may interpret bytes differently than
+	// the Intel SPB driver.
+	out[0] = addr & 0xff;		// low byte first
+	out[1] = addr >> 8;		// high byte second
 }
 
 
@@ -389,8 +410,6 @@ MxtDevice::_EncodeAddr(uint16 addr, uint8* out)
 status_t
 MxtDevice::_ReadInfoBlock()
 {
-	CALLED();
-
 	uint8 cmd[2] = { 0x00, 0x00 };	// Address 0x0000
 	uint8 data[7];
 
@@ -414,30 +433,45 @@ MxtDevice::_ReadInfoBlock()
 status_t
 MxtDevice::_ParseObjectTable()
 {
-	CALLED();
-
 	// Read number of objects from info block (offset 6, address 0x0006)
 	// maXTouch I2C addresses are big-endian per spec Section 4.1
-	uint8 cmd[2] = { 0x00, 0x06 };
+	uint8 encoded[2];
+	_EncodeAddr(0x0006, encoded);
 	uint8 data[1];
-	status_t status = _FetchBuffer(cmd, sizeof(cmd), data, sizeof(data));
+	TRACE("_ParseObjectTable: reading object count from addr 0x%02x%02x\n",
+		encoded[0], encoded[1]);
+
+	// Extra delay after info block read — device may need time to prepare
+	// subsequent register reads.
+	snooze(500);
+
+	status_t status = _FetchBuffer(encoded, sizeof(encoded), data, sizeof(data));
 	if (status != B_OK) {
-		ERROR("failed to read object count\n");
+		ERROR("failed to read object count: %s\n", strerror(status));
 		return status;
 	}
 
 	uint8 numObjects = data[0];
+	TRACE("_ParseObjectTable: numObjects=%u, tableSize=%" B_PRIu32 "\n",
+		numObjects, (uint32)(numObjects * 6));
+
+	if (numObjects == 0) {
+		ERROR("object count is zero — device may not be responding at this "
+			"address (check I2C address or bootloader mode)\n");
+		return B_ERROR;
+	}
+
 	size_t tableSize = numObjects * 6;
 
 	// Read the full object table (starts at address 0x0007)
-	cmd[0] = 0x00;
-	cmd[1] = 0x07;
+	uint8 encoded2[2];
+	_EncodeAddr(0x0007, encoded2);
 
 	uint8* tableData = new(std::nothrow) uint8[tableSize];
 	if (tableData == NULL)
 		return B_NO_MEMORY;
 
-	status = _FetchBuffer(cmd, sizeof(cmd), tableData, tableSize);
+	status = _FetchBuffer(encoded2, sizeof(encoded2), tableData, tableSize);
 	if (status != B_OK) {
 		ERROR("failed to read object table\n");
 		delete[] tableData;
@@ -505,46 +539,8 @@ MxtDevice::_ParseObjectTable()
 
 
 status_t
-MxtDevice::_CheckBootloaderState()
-{
-	CALLED();
-
-	if (fT6Address == 0) {
-		ERROR("T6 address not found\n");
-		return B_ERROR;
-	}
-
-	// T6 Status field is at offset 1 within the object data.
-	uint16 addr = fT6Address + 1;
-	uint8 encoded[2];
-	_EncodeAddr(addr, encoded);
-	uint8 data[1];
-
-	status_t status = _FetchBuffer(encoded, sizeof(encoded), data,
-		sizeof(data));
-	if (status != B_OK) {
-		ERROR("failed to read T6 status\n");
-		return status;
-	}
-
-	uint8 statusByte = data[0];
-	TRACE("T6 status: 0x%02x\n", statusByte);
-
-	if ((statusByte & 0xC0) == 0xC0) {
-		ERROR("device is in bootloader mode (status=0x%02x)\n", statusByte);
-		return B_DEVICE_NOT_FOUND;
-	}
-
-	TRACE("device is in application mode\n");
-	return B_OK;
-}
-
-
-status_t
 MxtDevice::_InitializePowerConfig()
 {
-	CALLED();
-
 	if (fT7Address == 0) {
 		ERROR("T7 address not found\n");
 		return B_ERROR;
@@ -588,8 +584,6 @@ MxtDevice::_InitializePowerConfig()
 status_t
 MxtDevice::_ReadTouchResolution()
 {
-	CALLED();
-
 	if (fHasT9) {
 		// T9 object: X Range at offset 6, Y Range at offset 7
 		uint8 encoded[2];
@@ -645,7 +639,10 @@ MxtDevice::_ReadMessage(uint8* buffer, size_t length)
 status_t
 MxtDevice::_ApplyDefaultConfig()
 {
-	CALLED();
+	if (gMxtConfigEntryCount == 0) {
+		ERROR("no config entries available\n");
+		return B_NO_INIT;
+	}
 
 	TRACE("Applying configuration (%" B_PRIuSIZE " entries)\n",
 		gMxtConfigEntryCount);
@@ -654,12 +651,11 @@ MxtDevice::_ApplyDefaultConfig()
 
 	for (size_t i = 0; i < gMxtConfigEntryCount; i++) {
 		const ConfigEntry& entry = gMxtConfigEntries[i];
-		TRACE("Config: objectID=0x%04x, instance=0x%04x, len=%" B_PRIuSIZE "\n",
+		TRACE("Config: objectID=0x%04x, offset=0x%04x, len=%" B_PRIuSIZE "\n",
 			entry.objectID, entry.startAddr, entry.payloadSize);
 
 		// Look up the object in the object table to get its base address.
-		// The "startAddr" field is an instance offset, not an absolute device
-		// address. Per spec: device_addr = object.start_address + offset.
+		// Per spec: device_addr = object.start_address + offset.
 		const mxt_object_entry* obj = fObjectTable.FindObject(entry.objectID);
 		if (obj == NULL) {
 			ERROR("config entry 0x%04x: object not found in table\n",
@@ -708,16 +704,17 @@ MxtDevice::_ApplyDefaultConfig()
 status_t
 MxtDevice::Initialize()
 {
-	CALLED();
-
 	TRACE("Starting maXTouch initialization sequence\n");
 
+	// Phase 1: Read Information Block (address 0x0000)
 	status_t status = _ReadInfoBlock();
 	if (status != B_OK) {
 		ERROR("failed to read info block\n");
 		return status;
 	}
 
+	// Phase 2: Parse Object Table — we need fT6Address before any
+	// T6 commands (soft reset, backup, etc.)
 	status = _ParseObjectTable();
 	if (status != B_OK) {
 		ERROR("failed to parse object table\n");
@@ -732,72 +729,21 @@ MxtDevice::Initialize()
 			fT5Address);
 	}
 
-	TRACE("Skipping RESET# GPIO sequence (not implemented)\n");
-
-	status = _CheckBootloaderState();
-	if (status != B_OK) {
-		ERROR("device in bootloader mode, attempting unlock\n");
-
-		uint8 encoded[2];
-		_EncodeAddr(fT6Address, encoded);
-		uint8 unlockCmd[] = { encoded[0], encoded[1], MXT_BOOTLOADER_UNLOCK_1,
-			MXT_BOOTLOADER_UNLOCK_2 };
-
-		status = _ExecCommand(I2C_OP_WRITE_STOP, unlockCmd, sizeof(unlockCmd),
-			NULL, 0);
-		if (status != B_OK) {
-			ERROR("failed to send bootloader unlock\n");
-			return status;
-		}
-
-		snooze(50000);
-
-		uint8 resetCmd[] = { encoded[0], encoded[1], MXT_BOOTLOADER_RESET,
-			0x01 };
-
-		status = _ExecCommand(I2C_OP_WRITE_STOP, resetCmd, sizeof(resetCmd),
-			NULL, 0);
-		if (status != B_OK) {
-			ERROR("failed to reset device after unlock\n");
-			return status;
-		}
-
-		snooze(100000);
-
-		status = _ReadInfoBlock();
-		if (status != B_OK) {
-			ERROR("failed to re-read info block after reset\n");
-			return status;
-		}
-
-		status = _ParseObjectTable();
-		if (status != B_OK) {
-			ERROR("failed to re-parse object table after reset\n");
-			return status;
-		}
-
-		status = _CheckBootloaderState();
-		if (status != B_OK) {
-			ERROR("device still in bootloader mode after unlock\n");
-			return status;
-		}
-
-		TRACE("Device unlocked from bootloader mode\n");
-	}
-
+	// Phase 3: Initialize Power Configuration
 	status = _InitializePowerConfig();
 	if (status != B_OK) {
 		ERROR("failed to initialize power config\n");
 		return status;
 	}
 
+	// Phase 4: Apply default configuration
 	status = _ApplyDefaultConfig();
 	if (status != B_OK) {
 		ERROR("failed to apply default configuration\n");
 		return status;
 	}
 
-	// Backup config to NVM (spec Section 10.2 step 6)
+	// Phase 5: Backup config to NVM (T6 + 1 = BackupNV register)
 	TRACE("Backing up config to NVM...\n");
 	uint8 encoded[2];
 	_EncodeAddr(fT6Address, encoded);
@@ -809,7 +755,7 @@ MxtDevice::Initialize()
 		return status;
 	}
 
-	// Soft reset — required per spec Section 10.2 step 7 for config to take effect
+	// Phase 6: Soft reset — required for config to take effect
 	TRACE("Sending soft reset...\n");
 	uint8 resetCmd[] = { encoded[0], encoded[1], MXT_T6_CMD_SOFT_RESET };
 	status = _ExecCommand(I2C_OP_WRITE_STOP, resetCmd, sizeof(resetCmd),
@@ -819,11 +765,11 @@ MxtDevice::Initialize()
 		return status;
 	}
 
-	// Wait for RESET status bit to clear (spec: wait up to 100ms)
+	// Wait for RESET bit (T6 + 0) to clear — spec: wait up to 100ms.
+	TRACE("Waiting for reset to complete...\n");
 	for (int i = 0; i < 100; i++) {
-		uint8 encoded[2];
-		_EncodeAddr(fT6Address, encoded);
 		uint8 data[1];
+		_EncodeAddr(fT6Address, encoded);
 		status = _FetchBuffer(encoded, sizeof(encoded), data, sizeof(data));
 		if (status == B_OK && !(data[0] & 0x01)) // RESET bit is clear
 			break;
@@ -832,6 +778,7 @@ MxtDevice::Initialize()
 
 	TRACE("Soft reset complete\n");
 
+	// Phase 7: Read touch resolution
 	status = _ReadTouchResolution();
 	if (status == B_OK) {
 		fHardwareSpecs.areaEndX = fTouchXRange;
@@ -839,7 +786,7 @@ MxtDevice::Initialize()
 		TRACE("Touchpad dimensions: %dx%d\n", fTouchXRange, fTouchYRange);
 	}
 
-	// Start worker thread — it will read T5 and signal condvar
+	// Phase 8: Start worker thread — polls T5 for touch reports
 	_StartWorker();
 
 	TRACE("Initialization sequence complete\n");

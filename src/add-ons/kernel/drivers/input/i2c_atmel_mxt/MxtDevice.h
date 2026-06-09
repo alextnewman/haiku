@@ -91,7 +91,6 @@ private:
 			// OBP-specific operations
 			status_t				_ReadInfoBlock();
 			status_t				_ParseObjectTable();
-			status_t				_CheckBootloaderState();
 			status_t				_InitializePowerConfig();
 			status_t				_ReadTouchResolution();
 			status_t				_ReadMessage(uint8* buffer, size_t length);

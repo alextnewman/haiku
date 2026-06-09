@@ -30,7 +30,6 @@ extern DeviceList *gDeviceList;
 #endif
 #define ERROR(x...) dprintf(DRIVER_NAME ": " x)
 #define TRACE_ALWAYS(x...)	dprintf(DRIVER_NAME ": " x)
-#define CALLED() 			TRACE("CALLED %s\n", __PRETTY_FUNCTION__)
 
 
 #endif	// _I2C_ATMEL_MXT_DRIVER_H
