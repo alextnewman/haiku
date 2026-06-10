@@ -29,6 +29,7 @@
 #define MXT_OBJECT_TYPE_T7		7	// Power Configuration
 #define MXT_OBJECT_TYPE_T9		9	// Multi-Touch Touchscreen (legacy)
 #define MXT_OBJECT_TYPE_T18		18	// Communications Config
+#define MXT_OBJECT_TYPE_T19		19	// GPIO/PWM Support
 #define MXT_OBJECT_TYPE_T44		44	// Message Count
 #define MXT_OBJECT_TYPE_T100	100	// Multi-Touch Touchscreen (modern)
 
@@ -95,11 +96,17 @@ private:
 			status_t				_ReadTouchResolution();
 			status_t				_ReadMessage(uint8* buffer, size_t length);
 			status_t				_ApplyDefaultConfig();
+			status_t				_WriteEssentialConfig();
 
 			// I2C wire helpers — all multi-byte addresses are big-endian on the
 			// wire (spec Section 4.1). These keep every callsite clean and audit-
 			// able; no manual byte-shuffling should appear elsewhere.
 			void					_EncodeAddr(uint16 addr, uint8* out);
+
+			// OBP helpers — compute report ID range for an object at a given
+			// index in the object table (spec Section 8.2).
+			uint8					_ReportIDMinAt(size_t index) const;
+			uint8					_ReportIDMaxAt(size_t index) const;
 
 			// Worker thread — reads T5 in a loop, ping-pong with caller via semaphore
 			static int32			_WorkerThread(void* cookie);
@@ -144,6 +151,8 @@ private:
 			uint8				fT5MsgSize;
 			uint32				fT6Address;
 			uint8				fT6ReportID;
+			uint8				fT18ReportID;
+			uint8				fT19ReportID;
 			uint32				fT7Address;
 			uint8				fT7Idle;
 			uint8				fT7Active;

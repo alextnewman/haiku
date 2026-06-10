@@ -148,6 +148,8 @@ i2c_atmel_mxt_free(void* _cookie)
 static float
 i2c_atmel_mxt_support(device_node* parent)
 {
+	TRACE_ALWAYS("i2c_atmel_mxt_support: node=%p\n", parent);
+
 	// Make sure parent is really the I2C bus manager
 	const char* bus;
 	if (sDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false))
@@ -156,7 +158,7 @@ i2c_atmel_mxt_support(device_node* parent)
 	if (strcmp(bus, "i2c"))
 		return 0.0;
 
-	TRACE("i2c_atmel_mxt_support found an i2c device %p\n", parent);
+	TRACE_ALWAYS("i2c_atmel_mxt_support: bus=%s\n", bus);
 
 	// Check whether it's an Atmel maXTouch device
 	uint64 handlePointer;
@@ -170,18 +172,20 @@ i2c_atmel_mxt_support(device_node* parent)
 	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &name,
 			false) == B_OK && name != NULL
 		&& strcmp(name, ACPI_NAME_ATMEL_MXT) == 0) {
-		TRACE("i2c_atmel_mxt_support found an atmel maxtouch i2c device\n");
+		TRACE_ALWAYS("i2c_atmel_mxt_support: matched HID=%s\n", name);
 		return 0.6;
 	}
 
 	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_CID_ITEM, &name,
 			false) == B_OK && name != NULL
 		&& strcmp(name, ACPI_NAME_ATMEL_MXT) == 0) {
-		TRACE("i2c_atmel_mxt_support found a compatible atmel maxtouch "
-			"i2c device\n");
+		TRACE_ALWAYS("i2c_atmel_mxt_support: matched CID=%s\n", name);
 		return 0.6;
 	}
 
+	TRACE_ALWAYS("i2c_atmel_mxt_support: no match, HID=(%s), CID=(%s)\n",
+		name ? name : "(null)",
+		(sDeviceManager->get_attr_string(parent, ACPI_DEVICE_CID_ITEM, &name, false) == B_OK && name != NULL) ? name : "(null)");
 	return 0.0;
 }
 
@@ -203,6 +207,21 @@ i2c_atmel_mxt_register_device(device_node* node)
 static status_t
 i2c_atmel_mxt_init_driver(device_node* node, void** driverCookie)
 {
+	TRACE_ALWAYS("i2c_atmel_mxt_init_driver: node=%p\n", node);
+
+	// Attributes are on the parent i2c/device/v1 node (set by I2CBus::RegisterDevice).
+	// The node passed here is a child created by _RegisterDynamic(), so attributes
+	// are inherited from parent — use searchParents=true.
+	const char* hid = NULL;
+	sDeviceManager->get_attr_string(node, ACPI_DEVICE_HID_ITEM, &hid, true);
+
+	uint16 slaveAddr = 0;
+	sDeviceManager->get_attr_uint16(node, I2C_DEVICE_SLAVE_ADDR_ITEM,
+		&slaveAddr, true);
+
+	TRACE_ALWAYS("i2c_atmel_mxt: matched node HID=%s, slave_addr=0x%02x\n",
+		hid ? hid : "(null)", slaveAddr);
+
 	device_node* parent;
 	i2c_device_interface* i2c;
 	i2c_device i2cCookie;

@@ -130,35 +130,104 @@ MxtDevice::_WorkerThread(void* cookie)
 
 	uint8 msgBuffer[MXT_MSG_SIZE];
 	size_t msgSize = MIN(device->fT5MsgSize, sizeof(msgBuffer));
+	int pollCount = 0;
 
 	while (!device->fRemoved) {
 		// Acquire the semaphore — only the worker can write when it has the ball
 		acquire_sem(device->fSemaphore);
 
-		uint8 addr[2];
-		device->_EncodeAddr(device->fT5Address, addr);
-		status_t status = device->_FetchBuffer(addr, sizeof(addr), msgBuffer,
-			msgSize);
-		if (status == B_OK) {
-			uint8 reportID = msgBuffer[0];
-			if (reportID != MXT_REPORT_ID_INVALID) {
-				// Only log when data changes — catches touches, not heartbeats
-				bool changed = memcmp(msgBuffer, device->fLastReportBytes, 5) != 0;
-				if (changed) {
-					TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
-						reportID, msgBuffer[0], msgBuffer[1], msgBuffer[2],
-						msgBuffer[3], msgBuffer[4]);
-					memcpy(device->fLastReportBytes, msgBuffer, 5);
+		// Per spec Section 5.2 and Windows driver: when T44 is present,
+		// messages are packed contiguously starting at T44+1. The count byte
+		// is at T44. We read from T44's address with msgSize bytes to get the
+		// count + first message in one transaction. This is the key pattern:
+		//   byte 0 = message count (T44 register)
+		//   bytes 1..N = first message data (at T44+1)
+		// Subsequent messages follow at T44+1+(i*msgSize).
+		uint8 messageCount = 0;
+		if (device->fT44Address != 0) {
+			uint8 addr[2];
+			device->_EncodeAddr(device->fT44Address, addr);
+			status_t countStatus = device->_FetchBuffer(addr, sizeof(addr),
+				msgBuffer, msgSize);
+			if (countStatus == B_OK) {
+				messageCount = msgBuffer[0];  // byte 0 = count
+
+				// Process first message (at offset 1, i.e. T44+1)
+				if (messageCount > 0 && messageCount < 0xFF) {
+					uint8 reportID = msgBuffer[1];
+					if (reportID != MXT_REPORT_ID_INVALID) {
+						bool changed = memcmp(msgBuffer + 1, device->fLastReportBytes, 5) != 0;
+						if (changed) {
+							TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
+								reportID, msgBuffer[1], msgBuffer[2], msgBuffer[3],
+								msgBuffer[4], msgBuffer[5]);
+							memcpy(device->fLastReportBytes, msgBuffer + 1, 5);
+						}
+						device->fCurrentReportLength = (int)MIN(msgSize - 1, sizeof(device->fCurrentReport));
+						memcpy(device->fCurrentReport, msgBuffer + 1, device->fCurrentReportLength);
+						device->fReportStatus = B_OK;
+					}
+
+					// Read remaining messages: each is msgSize bytes, packed at
+					// T44+1+(i*msgSize), ending with a 0xFF terminator.
+					for (uint8 i = 1; i < messageCount; i++) {
+						uint8 nextAddr[2];
+						device->_EncodeAddr(device->fT44Address + 1 + (i * msgSize),
+							nextAddr);
+						status_t readStatus = device->_FetchBuffer(nextAddr, sizeof(nextAddr),
+							msgBuffer, msgSize);
+						if (readStatus == B_OK) {
+							uint8 nextReportID = msgBuffer[0];
+							if (nextReportID == MXT_REPORT_ID_INVALID)
+								break;  // terminator reached
+
+							bool changed = memcmp(msgBuffer, device->fLastReportBytes, 5) != 0;
+							if (changed) {
+								TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
+									nextReportID, msgBuffer[0], msgBuffer[1], msgBuffer[2],
+									msgBuffer[3], msgBuffer[4]);
+								memcpy(device->fLastReportBytes, msgBuffer, 5);
+							}
+							device->fCurrentReportLength = (int)MIN(msgSize, sizeof(device->fCurrentReport));
+							memcpy(device->fCurrentReport, msgBuffer, device->fCurrentReportLength);
+							device->fReportStatus = B_OK;
+						}
+					}
 				}
-				device->fCurrentReportLength = (int)MIN(msgSize, sizeof(device->fCurrentReport));
-				memcpy(device->fCurrentReport, msgBuffer, device->fCurrentReportLength);
-				device->fReportStatus = B_OK;
 			} else {
-				snooze(1000); // no valid report, retry after short delay
+				ERROR("T44 I2C read failed: %s\n", strerror(countStatus));
 			}
 		} else {
-			snooze(1000); // I2C failure, retry after short delay
+			// No T44 — poll T5 directly (fallback path).
+			uint8 addr[2];
+			device->_EncodeAddr(device->fT5Address, addr);
+			status_t status = device->_FetchBuffer(addr, sizeof(addr), msgBuffer,
+				msgSize);
+			if (status == B_OK) {
+				uint8 reportID = msgBuffer[0];
+				if (reportID != MXT_REPORT_ID_INVALID) {
+					bool changed = memcmp(msgBuffer, device->fLastReportBytes, 5) != 0;
+					if (changed) {
+						TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
+							reportID, msgBuffer[0], msgBuffer[1], msgBuffer[2],
+							msgBuffer[3], msgBuffer[4]);
+						memcpy(device->fLastReportBytes, msgBuffer, 5);
+					}
+					device->fCurrentReportLength = (int)MIN(msgSize, sizeof(device->fCurrentReport));
+					memcpy(device->fCurrentReport, msgBuffer, device->fCurrentReportLength);
+					device->fReportStatus = B_OK;
+				}
+			} else {
+				ERROR("T5 poll I2C read failed: %s\n", strerror(status));
+			}
 		}
+
+		if (pollCount < 10) {
+			snooze(10000);  // 10ms between polls when idle
+		} else {
+			snooze(50000);  // 50ms when persistently idle
+		}
+		pollCount++;
 
 		// Release the semaphore — caller can now read and pass the ball back
 		release_sem(device->fSemaphore);
@@ -333,9 +402,24 @@ MxtDevice::_ReadAndParseReport(touchpad_movement* info, bigtime_t timeout,
 				info->xPosition, info->yPosition, fingers);
 		}
 	} else if (fHasT9) {
-		if (fCurrentReportLength >= 8) {
-			info->xPosition = reportCopy[2] | (reportCopy[3] << 8);
-			info->yPosition = reportCopy[4] | (reportCopy[5] << 8);
+		if (fCurrentReportLength >= 5) {
+			// T9 uses a custom 12-bit bit-packing across bytes [1-4]:
+			// byte[1]: flags (detect, press, release, etc.)
+			// byte[2]: X high nibble (bits [11:4])
+			// byte[3]: Y high nibble (bits [11:4])
+			// byte[4]: X low nibble (bits [7:4]) + Y low nibble (bits [3:0])
+			// Per Windows driver (atmel.c, AtmelTPProcessMessage)
+			uint16_t rawX = (reportCopy[2] << 4) | ((reportCopy[4] >> 4) & 0xf);
+			uint16_t rawY = (reportCopy[3] << 4) | (reportCopy[4] & 0xf);
+
+			// Scale down from 12-bit if range < 1024 (Windows driver logic)
+			if (fTouchXRange < 1024)
+				rawX >>= 2;
+			if (fTouchYRange < 1024)
+				rawY >>= 2;
+
+			info->xPosition = rawX;
+			info->yPosition = rawY;
 			TRACE("T9 touch: x=%u, y=%u, fingers=%u\n",
 				info->xPosition, info->yPosition, fingers);
 		}
@@ -419,14 +503,45 @@ MxtDevice::_ReadInfoBlock()
 		return status;
 	}
 
-	TRACE("Info Block: family=0x%02x (%u), variant=0x%02x (%u), "
+	TRACE_ALWAYS("Info Block: family=0x%02x (%u), variant=0x%02x (%u), "
 		"version=%u.%u, build=%u\n",
 		data[0], data[0], data[1], data[1],
 		(data[2] >> 4) & 0x0F, data[2] & 0x0F, data[3]);
-	TRACE("Info Block: xSize=%u, ySize=%u, numObjects=%u\n",
+	TRACE_ALWAYS("Info Block: xSize=%u, ySize=%u, numObjects=%u\n",
 		data[4], data[5], data[6]);
 
+	// Dump raw info block bytes for debugging — confirms we're talking to
+	// the right chip at the right I2C address.
+	TRACE_ALWAYS("Info Block raw: [0x%02x 0x%02x 0x%02x 0x%02x 0x%02x "
+		"0x%02x 0x%02x]\n",
+		data[0], data[1], data[2], data[3], data[4], data[5], data[6]);
+
 	return B_OK;
+}
+
+
+uint8
+MxtDevice::_ReportIDMinAt(size_t index) const
+{
+	uint8 minID = 1;
+	for (size_t j = 0; j < index; j++) {
+		const mxt_object_entry* obj = fObjectTable.ObjectAt(j);
+		if (obj && obj->numReportIDs > 0)
+			minID += obj->numReportIDs * obj->instances;
+	}
+	return minID;
+}
+
+
+uint8
+MxtDevice::_ReportIDMaxAt(size_t index) const
+{
+	const mxt_object_entry* obj = fObjectTable.ObjectAt(index);
+	if (!obj || obj->numReportIDs == 0)
+		return 0;
+
+	uint8 minID = _ReportIDMinAt(index);
+	return minID + obj->numReportIDs * obj->instances - 1;
 }
 
 
@@ -479,59 +594,91 @@ MxtDevice::_ParseObjectTable()
 	}
 
 	fObjectTable.Initialize(tableData, tableSize);
+
+	// Dump raw object table bytes for debugging — confirms the device is
+	// responding with valid Atmel data at the right I2C address.
+	dprintf("i2c_atmel_mxt: Object Table raw (%d bytes): ", (int)tableSize);
+	for (uint32 i = 0; i < tableSize && i < 48; i++) {
+		if (i % 12 == 0)
+			dprintf("\n");
+		dprintf("0x%02x ", tableData[i]);
+	}
+	dprintf("\n");
+
 	delete[] tableData;
 
-	// Cache important object addresses
-	const mxt_object_entry* t5 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T5);
-	if (t5) {
-		fT5Address = t5->startAddress;
-		fT5MsgSize = t5->size;
-		TRACE("T5 (Message Processor): addr=0x%04x, size=%u\n",
-			fT5Address, fT5MsgSize);
-	}
+	// Per spec Section 8.2: report IDs are assigned sequentially starting
+	// from 1, in the order objects appear in the Object Table.
+	// Every object with num_report_ids > 0 consumes report IDs regardless
+	// of whether we track it — other objects (T15 keys, T22 noise, etc.)
+	// may sit between our tracked objects and shift their ranges.
+	//
+	// Config objects (T5, T7, T44) may have numReportIDs == 0 but still
+	// need their addresses cached — only message-producing objects need
+	// report ID assignment.
+	for (size_t i = 0; i < fObjectTable.CountObjects(); i++) {
+		const mxt_object_entry& obj = *fObjectTable.ObjectAt(i);
 
-	const mxt_object_entry* t6 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T6);
-	if (t6) {
-		fT6Address = t6->startAddress;
-		TRACE("T6 (Command Processor): addr=0x%04x\n", fT6Address);
-	}
-
-	const mxt_object_entry* t7 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T7);
-	if (t7) {
-		fT7Address = t7->startAddress;
-		TRACE("T7 (Power Config): addr=0x%04x\n", fT7Address);
-	}
-
-	const mxt_object_entry* t9 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T9);
-	if (t9) {
-		fHasT9 = true;
-		fT9Address = t9->startAddress;
-		fT9ReportIDMin = t9->startAddress + 1;
-		fT9ReportIDMax = fT9ReportIDMin + t9->numReportIDs - 1;
-		TRACE("T9 (Multi-Touch): addr=0x%04x, reportIDs=%u-%u\n",
-			fT9Address, fT9ReportIDMin, fT9ReportIDMax);
-	}
-
-	const mxt_object_entry* t100 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T100);
-	if (t100) {
-		fHasT100 = true;
-		fT100Address = t100->startAddress;
-		fT100ReportIDMin = t100->startAddress + 1;
-		fT100ReportIDMax = fT100ReportIDMin + t100->numReportIDs - 1;
-		TRACE("T100 (Multi-Touch): addr=0x%04x, reportIDs=%u-%u\n",
-			fT100Address, fT100ReportIDMin, fT100ReportIDMax);
-	}
-
-	const mxt_object_entry* t18 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T18);
-	if (t18) {
-		fT18Address = t18->startAddress;
-		TRACE("T18 (Comm Config): addr=0x%04x\n", fT18Address);
-	}
-
-	const mxt_object_entry* t44 = fObjectTable.FindObject(MXT_OBJECT_TYPE_T44);
-	if (t44) {
-		fT44Address = t44->startAddress;
-		TRACE("T44 (Message Count): addr=0x%04x\n", fT44Address);
+		switch (obj.type) {
+			case MXT_OBJECT_TYPE_T5: {
+				fT5Address = obj.startAddress;
+				// T5 message size excludes the checksum byte (spec Section 9.1).
+				// The Windows driver does mxt_obj_size(obj) - 1 when CRC is disabled.
+				fT5MsgSize = obj.size - 1;
+				TRACE("T5 (Message Processor): addr=0x%04x, size=%u\n",
+					fT5Address, fT5MsgSize);
+				break;
+			}
+			case MXT_OBJECT_TYPE_T6: {
+				fT6Address = obj.startAddress;
+				fT6ReportID = _ReportIDMinAt(i);
+				TRACE("T6 (Command Processor): addr=0x%04x, reportID=%u\n",
+					fT6Address, fT6ReportID);
+				break;
+			}
+			case MXT_OBJECT_TYPE_T7:
+				fT7Address = obj.startAddress;
+				TRACE("T7 (Power Config): addr=0x%04x\n", fT7Address);
+				break;
+			case MXT_OBJECT_TYPE_T9: {
+				uint8 minID = _ReportIDMinAt(i);
+				uint8 maxID = _ReportIDMaxAt(i);
+				fHasT9 = true;
+				fT9Address = obj.startAddress;
+				fT9ReportIDMin = minID;
+				fT9ReportIDMax = maxID;
+				TRACE("T9 (Multi-Touch): addr=0x%04x, reportIDs=%u-%u\n",
+					fT9Address, fT9ReportIDMin, fT9ReportIDMax);
+				break;
+			}
+			case MXT_OBJECT_TYPE_T100: {
+				uint8 minID = _ReportIDMinAt(i);
+				uint8 maxID = _ReportIDMaxAt(i);
+				fHasT100 = true;
+				fT100Address = obj.startAddress;
+				fT100ReportIDMin = minID;
+				fT100ReportIDMax = maxID;
+				TRACE("T100 (Multi-Touch): addr=0x%04x, reportIDs=%u-%u\n",
+					fT100Address, fT100ReportIDMin, fT100ReportIDMax);
+				break;
+			}
+			case MXT_OBJECT_TYPE_T18: {
+				fT18Address = obj.startAddress;
+				fT18ReportID = _ReportIDMinAt(i);
+				TRACE("T18 (Comm Config): addr=0x%04x, reportID=%u\n",
+					fT18Address, fT18ReportID);
+				break;
+			}
+			case MXT_OBJECT_TYPE_T19: {
+				fT19ReportID = _ReportIDMinAt(i);
+				TRACE("T19 (GPIO/PWM): reportID=%u\n", fT19ReportID);
+				break;
+			}
+			case MXT_OBJECT_TYPE_T44:
+				fT44Address = obj.startAddress;
+				TRACE("T44 (Message Count): addr=0x%04x\n", fT44Address);
+				break;
+		}
 	}
 
 	return B_OK;
@@ -584,42 +731,71 @@ MxtDevice::_InitializePowerConfig()
 status_t
 MxtDevice::_ReadTouchResolution()
 {
-	if (fHasT9) {
-		// T9 object: X Range at offset 6, Y Range at offset 7
-		uint8 encoded[2];
-		_EncodeAddr(fT9Address + 6, encoded);
-		uint8 data[4];
+	status_t status = B_OK;
 
-		status_t status = _FetchBuffer(encoded, sizeof(encoded), data,
-			sizeof(data));
+	if (fHasT9) {
+		// T9 object: X Range at offset 18, Y Range at offset 20
+		// Per spec Section 4.1 and Windows driver (atmel_mxt.h MXT_T9_RANGE=18)
+		uint8 encoded[2];
+		uint8 data[2];
+
+		_EncodeAddr(fT9Address + 18, encoded);
+		status = _FetchBuffer(encoded, sizeof(encoded), data, sizeof(data));
 		if (status == B_OK) {
-			fTouchXRange = (data[0] << 8) | data[1];
-			fTouchYRange = (data[2] << 8) | data[3];
-			TRACE("T9 X Range: %u, Y Range: %u\n",
-				fTouchXRange, fTouchYRange);
+			fTouchXRange = data[0] | (data[1] << 8);
+			TRACE("T9 X Range: %u\n", fTouchXRange);
+		}
+
+		if (status == B_OK) {
+			_EncodeAddr(fT9Address + 20, encoded);
+			status = _FetchBuffer(encoded, sizeof(encoded), data, sizeof(data));
+			if (status == B_OK) {
+				fTouchYRange = data[0] | (data[1] << 8);
+				TRACE("T9 Y Range: %u\n", fTouchYRange);
+			}
+		}
+
+		// Windows driver fallback: if range reads as zero, default to 1023
+		if (status == B_OK && fTouchXRange == 0) {
+			TRACE("T9 X Range is zero, defaulting to 1023\n");
+			fTouchXRange = 1023;
+		}
+		if (status == B_OK && fTouchYRange == 0) {
+			TRACE("T9 Y Range is zero, defaulting to 1023\n");
+			fTouchYRange = 1023;
 		}
 	} else if (fHasT100) {
 		// T100 object: X Range at offset 13, Y Range at offset 24
 		uint8 encoded[2];
-		_EncodeAddr(fT100Address + 13, encoded);
 		uint8 data[2];
 
-		status_t status = _FetchBuffer(encoded, sizeof(encoded), data,
-			sizeof(data));
+		_EncodeAddr(fT100Address + 13, encoded);
+		status = _FetchBuffer(encoded, sizeof(encoded), data, sizeof(data));
 		if (status == B_OK) {
-			fTouchXRange = (data[0] << 8) | data[1];
+			fTouchXRange = data[0] | (data[1] << 8);
 			TRACE("T100 X Range: %u\n", fTouchXRange);
 		}
 
-		_EncodeAddr(fT100Address + 24, encoded);
-		status = _FetchBuffer(encoded, sizeof(encoded), data, sizeof(data));
 		if (status == B_OK) {
-			fTouchYRange = (data[0] << 8) | data[1];
-			TRACE("T100 Y Range: %u\n", fTouchYRange);
+			_EncodeAddr(fT100Address + 24, encoded);
+			status = _FetchBuffer(encoded, sizeof(encoded), data, sizeof(data));
+			if (status == B_OK) {
+				fTouchYRange = data[0] | (data[1] << 8);
+				TRACE("T100 Y Range: %u\n", fTouchYRange);
+			}
+		}
+
+		if (status == B_OK && fTouchXRange == 0) {
+			TRACE("T100 X Range is zero, defaulting to 1023\n");
+			fTouchXRange = 1023;
+		}
+		if (status == B_OK && fTouchYRange == 0) {
+			TRACE("T100 Y Range is zero, defaulting to 1023\n");
+			fTouchYRange = 1023;
 		}
 	}
 
-	return B_OK;
+	return status;
 }
 
 
@@ -647,27 +823,61 @@ MxtDevice::_ApplyDefaultConfig()
 	TRACE("Applying configuration (%" B_PRIuSIZE " entries)\n",
 		gMxtConfigEntryCount);
 
-	const size_t kMaxPayloadPerChunk = 30;
-
+	// Structural validation: verify that config entries reference objects
+	// present in the parsed object table. The Windows driver validates
+	// CRC-24 over config space before applying; we use structural checks
+	// to ensure we don't corrupt device state by writing to unknown
+	// addresses. Critical objects (T7 power config, T9/T100 touch) must
+	// be present — without them the device remains in an unconfigured state.
 	for (size_t i = 0; i < gMxtConfigEntryCount; i++) {
 		const ConfigEntry& entry = gMxtConfigEntries[i];
-		TRACE("Config: objectID=0x%04x, offset=0x%04x, len=%" B_PRIuSIZE "\n",
-			entry.objectID, entry.startAddr, entry.payloadSize);
+		uint8 type = static_cast<uint8>(entry.objectID & 0xff);
 
-		// Look up the object in the object table to get its base address.
-		// Per spec: device_addr = object.start_address + offset.
-		const mxt_object_entry* obj = fObjectTable.FindObject(entry.objectID);
+		const mxt_object_entry* obj = fObjectTable.FindObject(type);
 		if (obj == NULL) {
-			ERROR("config entry 0x%04x: object not found in table\n",
-				entry.objectID);
+			// Critical objects: T7 (power config), T9/T100 (touch).
+			// Non-critical objects are skipped with a trace.
+			if (type == MXT_OBJECT_TYPE_T7
+				|| type == MXT_OBJECT_TYPE_T9
+				|| type == MXT_OBJECT_TYPE_T100) {
+				ERROR("config entry 0x%04x: critical object type %u not "
+					"found in object table (refusing to download config)\n",
+					entry.objectID, type);
+				return B_BAD_DATA;
+			}
+			TRACE("config entry 0x%04x: non-critical object type %u not "
+				"found in table (skipping)\n",
+				entry.objectID, type);
 			continue;
 		}
 
+		TRACE("Config: objectID=0x%04x, offset=0x%04x, len=%" B_PRIuSIZE "\n",
+			entry.objectID, entry.startAddr, entry.payloadSize);
+
+		// Clamp the write to the object's actual data region size.
+		// Writing past the end would corrupt the next object — a bug that
+		// can leave the device in an unrecoverable state.
+		uint32 objSize = obj->size * obj->instances;
 		uint16 deviceAddr = obj->startAddress + entry.startAddr;
+		size_t maxOffset = objSize - (deviceAddr - obj->startAddress);
+		if (maxOffset == 0 || maxOffset > objSize) {
+			ERROR("config entry 0x%04x: offset %u beyond object size %u "
+				"(truncating to 0)\n",
+				entry.objectID, deviceAddr - obj->startAddress, objSize);
+			continue;
+		}
+
+		size_t effectivePayloadSize = MIN(entry.payloadSize, maxOffset);
+		if (effectivePayloadSize < entry.payloadSize) {
+			TRACE("config entry 0x%04x: payload truncated from %" B_PRIuSIZE
+				" to %zu (object size=%u)\n",
+				entry.objectID, entry.payloadSize, effectivePayloadSize, objSize);
+		}
+
 		size_t offset = 0;
-		while (offset < entry.payloadSize) {
-			size_t chunkSize = MIN(entry.payloadSize - offset,
-				kMaxPayloadPerChunk);
+		while (offset < effectivePayloadSize) {
+			size_t chunkSize = MIN(effectivePayloadSize - offset,
+				30);
 			size_t cmdSize = 2 + chunkSize;
 			uint8 cmd[32];
 
@@ -686,10 +896,66 @@ MxtDevice::_ApplyDefaultConfig()
 				break;
 			}
 
-			TRACE("Config entry 0x%04x written to 0x%04x+%zu (%zu bytes)\n",
-				entry.objectID, deviceAddr, offset, chunkSize);
+			TRACE("Config entry 0x%04x written to 0x%04x (%zu bytes)\n",
+				entry.objectID, deviceAddr, chunkSize);
 			offset += chunkSize;
 			deviceAddr += (uint16)chunkSize;
+		}
+	}
+
+	return B_OK;
+}
+
+
+status_t
+MxtDevice::_WriteEssentialConfig()
+{
+	// Write essential configuration values directly, matching the Windows
+	// driver's hard-coded approach. This ensures critical settings are
+	// applied even if the generic config file has issues.
+	status_t status = B_OK;
+
+	// T7 (Power Config): Active=20, Idle=100 — matches Windows driver defaults
+	if (fT7Address != 0) {
+		TRACE("Writing T7 power config: Active=20, Idle=100\n");
+		uint8 encoded[2];
+		_EncodeAddr(fT7Address, encoded);
+		uint8 t7Cmd[] = { encoded[0], encoded[1], MXT_DEFAULT_T7_ACTIVE,
+			MXT_DEFAULT_T7_IDLE };
+		status = _ExecCommand(I2C_OP_WRITE_STOP, t7Cmd, sizeof(t7Cmd),
+			NULL, 0);
+		if (status != B_OK) {
+			ERROR("failed to write T7 power config\n");
+			return status;
+		}
+	}
+
+	// T9 (Multi-Touch): Ctrl=0x83 — enables DETECT and PRESS detection
+	// This is critical: without it, the device produces no touch messages.
+	if (fHasT9 && fT9Address != 0) {
+		TRACE("Writing T9 Ctrl: 0x83 (DETECT + PRESS enable)\n");
+		uint8 encoded[2];
+		_EncodeAddr(fT9Address, encoded);
+		uint8 t9Cmd[] = { encoded[0], encoded[1], 0x83 };
+		status = _ExecCommand(I2C_OP_WRITE_STOP, t9Cmd, sizeof(t9Cmd),
+			NULL, 0);
+		if (status != B_OK) {
+			ERROR("failed to write T9 Ctrl\n");
+			return status;
+		}
+	}
+
+	// T18 (Comm Config): Ctrl=0x00 — default interrupt behavior
+	if (fT18Address != 0) {
+		TRACE("Writing T18 Ctrl: 0x00\n");
+		uint8 encoded[2];
+		_EncodeAddr(fT18Address, encoded);
+		uint8 t18Cmd[] = { encoded[0], encoded[1], 0x00 };
+		status = _ExecCommand(I2C_OP_WRITE_STOP, t18Cmd, sizeof(t18Cmd),
+			NULL, 0);
+		if (status != B_OK) {
+			ERROR("failed to write T18 Ctrl\n");
+			return status;
 		}
 	}
 
@@ -721,42 +987,12 @@ MxtDevice::Initialize()
 		return status;
 	}
 
-	// Spec Section 9.7: when T44 is present, T5 must be at T44+1.
-	if (fT44Address != 0 && fT5Address == fObjectTable.GetStartAddress(
-			MXT_OBJECT_TYPE_T5)) {
-		fT5Address = fT44Address + 1;
-		TRACE("T44 present: adjusted T5 address to 0x%04x (T44+1)\n",
-			fT5Address);
-	}
-
-	// Phase 3: Initialize Power Configuration
-	status = _InitializePowerConfig();
-	if (status != B_OK) {
-		ERROR("failed to initialize power config\n");
-		return status;
-	}
-
-	// Phase 4: Apply default configuration
-	status = _ApplyDefaultConfig();
-	if (status != B_OK) {
-		ERROR("failed to apply default configuration\n");
-		return status;
-	}
-
-	// Phase 5: Backup config to NVM (T6 + 1 = BackupNV register)
-	TRACE("Backing up config to NVM...\n");
+	// Phase 3: Soft reset — the Windows driver does this even without
+	// config download. This clears any stale device state and ensures
+	// we start from a known baseline before applying configuration.
+	TRACE("Sending soft reset...\n");
 	uint8 encoded[2];
 	_EncodeAddr(fT6Address, encoded);
-	uint8 backupCmd[] = { encoded[0], encoded[1], 0x55 }; // T6 BackupNV
-	status = _ExecCommand(I2C_OP_WRITE_STOP, backupCmd, sizeof(backupCmd),
-		NULL, 0);
-	if (status != B_OK) {
-		ERROR("failed to backup config\n");
-		return status;
-	}
-
-	// Phase 6: Soft reset — required for config to take effect
-	TRACE("Sending soft reset...\n");
 	uint8 resetCmd[] = { encoded[0], encoded[1], MXT_T6_CMD_SOFT_RESET };
 	status = _ExecCommand(I2C_OP_WRITE_STOP, resetCmd, sizeof(resetCmd),
 		NULL, 0);
@@ -778,15 +1014,34 @@ MxtDevice::Initialize()
 
 	TRACE("Soft reset complete\n");
 
-	// Phase 7: Read touch resolution
+	// Phase 4: Load configuration — the Windows driver validates CRC-24
+	// over config space and applies it as a fundamental step. Without
+	// config, the T9/T100 object may be in a factory default state where
+	// range registers return 0 and touch events are not reported.
+	status = _ApplyDefaultConfig();
+	if (status != B_OK) {
+		ERROR("config download failed (%s), falling back to essential "
+			"config\n", strerror(status));
+		status = _WriteEssentialConfig();
+		if (status != B_OK)
+			ERROR("essential config also failed (%s)\n", strerror(status));
+	}
+
+	// Phase 5: Read touch resolution — device is now properly configured.
+	// The Windows driver reads T9/T100 resolution from the device after
+	// config has been validated and applied. Reading before config causes
+	// 0x0 dimensions because the chip's range registers are zero in the
+	// factory default state.
 	status = _ReadTouchResolution();
 	if (status == B_OK) {
 		fHardwareSpecs.areaEndX = fTouchXRange;
 		fHardwareSpecs.areaEndY = fTouchYRange;
 		TRACE("Touchpad dimensions: %dx%d\n", fTouchXRange, fTouchYRange);
+	} else {
+		ERROR("failed to read touch resolution: %s\n", strerror(status));
 	}
 
-	// Phase 8: Start worker thread — polls T5 for touch reports
+	// Start worker thread — polls T5 for touch reports
 	_StartWorker();
 
 	TRACE("Initialization sequence complete\n");
