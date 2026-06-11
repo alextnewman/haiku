@@ -13,7 +13,6 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers input hid_sh
 KernelAddon i2c_atmel_mxt :
 	DeviceList.cpp
 	Driver.cpp
-	MxtConfig.cpp
 	MxtDevice.cpp
 	ObjectTable.cpp
 ;

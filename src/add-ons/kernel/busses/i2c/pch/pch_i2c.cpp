@@ -126,6 +126,12 @@ exec_command(i2c_bus_cookie cookie, i2c_op op, i2c_addr slaveAddress,
 		return B_BUSY;
 	}
 
+	// BayTrail (ATOM) I2C controller has a FIFO corruption bug.
+	// Writing to the CLR_STOP_DET register before each transaction
+	// resets the FIFO and prevents corruption on repeated-start reads.
+	if (bus->version == PCH_ATOM)
+		write32(bus->registers + PCH_IC_CLR_STOP_DET, 0);
+
 	TRACE("exec_command: write slave address\n");
 
 	enable_device(bus, false);

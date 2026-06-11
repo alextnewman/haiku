@@ -11,7 +11,6 @@
 
 #include "HIDReport.h"
 #include "I2CHIDProtocol.h"
-#include "MxtConfig.h"
 #include "ObjectTable.h"
 
 
@@ -90,6 +89,7 @@ private:
 			status_t			_WaitForReport(bigtime_t timeout);
 
 			// OBP-specific operations
+			status_t				_DrainMessages();
 			status_t				_ReadInfoBlock();
 			status_t				_ParseObjectTable();
 			status_t				_InitializePowerConfig();

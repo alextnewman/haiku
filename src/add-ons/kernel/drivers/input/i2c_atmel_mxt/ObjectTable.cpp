@@ -64,15 +64,15 @@ ObjectTable::_ParseEntries(uint8* data, size_t length)
 		uint8* entry = data + (i * 6);
 
 		fObjects[i].type = entry[0];
-		// Object table entries are big-endian per spec Section 3.2
-		// entry[1] is high byte, entry[2] is low byte — convert to host order
-		fObjects[i].startAddress = (entry[1] << 8) | entry[2];
+		// Object table entries are little-endian per the Windows driver.
+		// entry[1] is low byte, entry[2] is high byte — convert to host order.
+		fObjects[i].startAddress = entry[1] | (entry[2] << 8);
 		fObjects[i].size = entry[3] + 1;
 		fObjects[i].instances = entry[4] + 1;
 		fObjects[i].numReportIDs = entry[5];
 
-		TRACE("Object %zu: type=%u, addr=0x%04x, size=%u, instances=%u, reportIDs=%u\n",
-			i, fObjects[i].type, fObjects[i].startAddress,
+		TRACE("Object %" B_PRIu32 ": type=%u, addr=0x%04x, size=%u, instances=%u, reportIDs=%u\n",
+			(uint32)i, fObjects[i].type, fObjects[i].startAddress,
 			fObjects[i].size, fObjects[i].instances, fObjects[i].numReportIDs);
 	}
 

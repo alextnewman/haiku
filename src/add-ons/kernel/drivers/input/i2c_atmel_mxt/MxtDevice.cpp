@@ -8,7 +8,6 @@
 
 
 #include "Driver.h"
-#include "MxtConfig.h"
 #include "MxtDevice.h"
 
 #include <kernel.h>
@@ -451,12 +450,22 @@ MxtDevice::_FetchBuffer(uint8* cmd, size_t cmdLength, void* buffer,
 	if (bufferLength == 0)
 		return B_BAD_VALUE;
 
-	// BayTrail I2C controllers need a small delay between consecutive
-	// transactions to ensure the device is ready for the next operation.
-	snooze(100);
+	// BayTrail DesignWare I2C controllers require separate transactions for
+	// the address pointer write and the data read. Combining them into a
+	// single repeated-start transaction causes the controller to generate
+	// the RESTART too quickly — the device doesn't have time to latch the
+	// register address before the read phase begins. This matches the Windows
+	// driver's two-transaction approach (mxt_read_reg).
+	status_t status = _ExecCommand(I2C_OP_WRITE_STOP, cmd, cmdLength,
+		NULL, 0);
+	if (status != B_OK)
+		return status;
 
-	status_t status = _ExecCommand(I2C_OP_READ_STOP, cmd, cmdLength, buffer,
-		bufferLength);
+	// Give the device time to latch the register address internally.
+	// Linux atmel_mxt_ts uses 10us; we use 50us for margin on BayTrail.
+	snooze(50);
+
+	status = _ExecCommand(I2C_OP_READ_STOP, NULL, 0, buffer, bufferLength);
 	if (status != B_OK)
 		return status;
 
@@ -472,16 +481,14 @@ MxtDevice::_FetchBuffer(uint8* cmd, size_t cmdLength, void* buffer,
 
 
 // ----------------------------------------------------------------#
-// I2C wire helpers (spec Section 4.1 — all addresses big-endian)
+// I2C wire helpers — address bytes are little-endian on the wire.
+// Matches the Windows driver's mxt_read_reg / mxt_write_reg_buf which
+// sends {reg & 0xff, reg >> 8} (low byte first, high byte second).
 // ----------------------------------------------------------------
 
 void
 MxtDevice::_EncodeAddr(uint16 addr, uint8* out)
 {
-	// NOTE: The Windows ChromeOS touchpad driver sends address bytes as
-	// {low, high} (LE order). If this doesn't work, try BE order instead.
-	// The Haiku pch_i2c controller may interpret bytes differently than
-	// the Intel SPB driver.
 	out[0] = addr & 0xff;		// low byte first
 	out[1] = addr >> 8;		// high byte second
 }
@@ -597,8 +604,8 @@ MxtDevice::_ParseObjectTable()
 
 	// Dump raw object table bytes for debugging — confirms the device is
 	// responding with valid Atmel data at the right I2C address.
-	dprintf("i2c_atmel_mxt: Object Table raw (%d bytes): ", (int)tableSize);
-	for (uint32 i = 0; i < tableSize && i < 48; i++) {
+	dprintf("i2c_atmel_mxt: Object Table raw (%" B_PRIu32 " bytes): ", (uint32)tableSize);
+	for (uint32 i = 0; i < tableSize; i++) {
 		if (i % 12 == 0)
 			dprintf("\n");
 		dprintf("0x%02x ", tableData[i]);
@@ -813,96 +820,86 @@ MxtDevice::_ReadMessage(uint8* buffer, size_t length)
 
 
 status_t
+MxtDevice::_DrainMessages()
+{
+	// Drain all pending messages from the device. The Windows driver calls
+	// AtmelTPProcessMessagesUntilInvalid after parsing the object table and
+	// before resetting — this clears any stale messages accumulated during
+	// power-on or firmware initialization. Without this, the device may be
+	// in an undefined state when we issue a soft reset.
+	//
+	// We read up to max_reportid messages from T5 (or T44+T5 if available).
+	// Each message is processed; when we encounter report ID 0xFF (invalid),
+	// the drain stops. This matches the Windows driver's behavior exactly.
+
+	if (fT5Address == 0 || fT5MsgSize == 0)
+		return B_ERROR;
+
+	TRACE("_DrainMessages: draining pending messages\n");
+
+	uint32 maxMsgs = fT9ReportIDMax;
+	if (maxMsgs == 0)
+		maxMsgs = fT100ReportIDMax;
+	if (maxMsgs == 0)
+		maxMsgs = 16; // safety fallback
+
+	uint8 msgBuffer[MXT_MSG_SIZE];
+	uint8 tries = 2;
+	uint8 readCount = 0;
+
+	do {
+		uint8 addr[2];
+		_EncodeAddr(fT5Address, addr);
+		status_t status = _FetchBuffer(addr, sizeof(addr),
+			msgBuffer, fT5MsgSize);
+		if (status != B_OK)
+			break;
+
+		readCount = 0;
+		for (uint32 i = 0; i < maxMsgs; i++) {
+			uint8 reportID = msgBuffer[0];
+			if (reportID == MXT_REPORT_ID_INVALID || reportID == 0)
+				break; // invalid message — drain complete
+
+			readCount++;
+
+			// Check if this is a T6 command message (status + CRC)
+			if (reportID == fT6ReportID)
+				continue; // ignore command processor messages
+
+			// Check if this is a T9 or T100 touch message
+			if (fHasT9 && reportID >= fT9ReportIDMin && reportID <= fT9ReportIDMax) {
+				TRACE("Drain: T9 report ID=0x%02x, flags=0x%02x\n",
+					reportID, msgBuffer[1]);
+				continue;
+			}
+			if (fHasT100 && reportID >= fT100ReportIDMin && reportID <= fT100ReportIDMax) {
+				TRACE("Drain: T100 report ID=0x%02x, flags=0x%02x\n",
+					reportID, msgBuffer[1]);
+				continue;
+			}
+
+			TRACE("Drain: unknown report ID=0x%02x\n", reportID);
+		}
+
+		// If we read fewer messages than max, we hit an invalid one — done
+		if (readCount < maxMsgs)
+			break;
+	} while (--tries > 0);
+
+	TRACE("_DrainMessages: drained %u messages\n", readCount);
+	return B_OK;
+}
+
+
+status_t
 MxtDevice::_ApplyDefaultConfig()
 {
-	if (gMxtConfigEntryCount == 0) {
-		ERROR("no config entries available\n");
-		return B_NO_INIT;
-	}
-
-	TRACE("Applying configuration (%" B_PRIuSIZE " entries)\n",
-		gMxtConfigEntryCount);
-
-	// Structural validation: verify that config entries reference objects
-	// present in the parsed object table. The Windows driver validates
-	// CRC-24 over config space before applying; we use structural checks
-	// to ensure we don't corrupt device state by writing to unknown
-	// addresses. Critical objects (T7 power config, T9/T100 touch) must
-	// be present — without them the device remains in an unconfigured state.
-	for (size_t i = 0; i < gMxtConfigEntryCount; i++) {
-		const ConfigEntry& entry = gMxtConfigEntries[i];
-		uint8 type = static_cast<uint8>(entry.objectID & 0xff);
-
-		const mxt_object_entry* obj = fObjectTable.FindObject(type);
-		if (obj == NULL) {
-			// Critical objects: T7 (power config), T9/T100 (touch).
-			// Non-critical objects are skipped with a trace.
-			if (type == MXT_OBJECT_TYPE_T7
-				|| type == MXT_OBJECT_TYPE_T9
-				|| type == MXT_OBJECT_TYPE_T100) {
-				ERROR("config entry 0x%04x: critical object type %u not "
-					"found in object table (refusing to download config)\n",
-					entry.objectID, type);
-				return B_BAD_DATA;
-			}
-			TRACE("config entry 0x%04x: non-critical object type %u not "
-				"found in table (skipping)\n",
-				entry.objectID, type);
-			continue;
-		}
-
-		TRACE("Config: objectID=0x%04x, offset=0x%04x, len=%" B_PRIuSIZE "\n",
-			entry.objectID, entry.startAddr, entry.payloadSize);
-
-		// Clamp the write to the object's actual data region size.
-		// Writing past the end would corrupt the next object — a bug that
-		// can leave the device in an unrecoverable state.
-		uint32 objSize = obj->size * obj->instances;
-		uint16 deviceAddr = obj->startAddress + entry.startAddr;
-		size_t maxOffset = objSize - (deviceAddr - obj->startAddress);
-		if (maxOffset == 0 || maxOffset > objSize) {
-			ERROR("config entry 0x%04x: offset %u beyond object size %u "
-				"(truncating to 0)\n",
-				entry.objectID, deviceAddr - obj->startAddress, objSize);
-			continue;
-		}
-
-		size_t effectivePayloadSize = MIN(entry.payloadSize, maxOffset);
-		if (effectivePayloadSize < entry.payloadSize) {
-			TRACE("config entry 0x%04x: payload truncated from %" B_PRIuSIZE
-				" to %zu (object size=%u)\n",
-				entry.objectID, entry.payloadSize, effectivePayloadSize, objSize);
-		}
-
-		size_t offset = 0;
-		while (offset < effectivePayloadSize) {
-			size_t chunkSize = MIN(effectivePayloadSize - offset,
-				30);
-			size_t cmdSize = 2 + chunkSize;
-			uint8 cmd[32];
-
-			uint8 encoded[2];
-			_EncodeAddr(deviceAddr, encoded);
-			cmd[0] = encoded[0];
-			cmd[1] = encoded[1];
-			memcpy(cmd + 2, entry.payload + offset, chunkSize);
-
-			status_t status = _ExecCommand(I2C_OP_WRITE_STOP, cmd, cmdSize,
-				NULL, 0);
-			if (status != B_OK) {
-				ERROR("failed to write config entry 0x%04x at "
-					"0x%04x+%zu: %s\n",
-					entry.objectID, deviceAddr, offset, strerror(status));
-				break;
-			}
-
-			TRACE("Config entry 0x%04x written to 0x%04x (%zu bytes)\n",
-				entry.objectID, deviceAddr, chunkSize);
-			offset += chunkSize;
-			deviceAddr += (uint16)chunkSize;
-		}
-	}
-
+	// The ChromeOS UEFI firmware (MrChromebox) already programs the
+	// device with working configuration. We skip config download entirely
+	// and rely on the firmware-provided state, matching the Windows driver
+	// approach which does not download a config file.
+	TRACE("_ApplyDefaultConfig: skipping (firmware provides config)\n");
 	return B_OK;
 }
 
@@ -964,7 +961,7 @@ MxtDevice::_WriteEssentialConfig()
 
 
 // ----------------------------------------------------------------#
-// Full initialization sequence per OBP spec Section 7
+// Full initialization sequence — matches Windows driver BOOTTRACKPAD
 // ----------------------------------------------------------------
 
 status_t
@@ -987,10 +984,36 @@ MxtDevice::Initialize()
 		return status;
 	}
 
-	// Phase 3: Soft reset — the Windows driver does this even without
+	// Phase 3: Drain all pending messages. The Windows driver calls
+	// AtmelTPProcessMessagesUntilInvalid after parsing the object table
+	// and before doing anything else. This clears any stale messages
+	// accumulated during power-on or firmware initialization, ensuring
+	// we start from a clean state.
+	TRACE("Phase 3: Draining pending messages\n");
+	status = _DrainMessages();
+	if (status != B_OK) {
+		ERROR("failed to drain messages\n");
+		// Non-fatal — continue anyway
+	}
+
+	// Phase 4: Read touch resolution — BEFORE soft reset. The Windows
+	// driver reads T9/T100 range registers while the firmware-provided
+	// configuration is still active. If we reset first, the chip returns
+	// to factory defaults where range registers are 0x0.
+	TRACE("Phase 4: Reading touch resolution (pre-reset)\n");
+	status = _ReadTouchResolution();
+	if (status == B_OK) {
+		fHardwareSpecs.areaEndX = fTouchXRange;
+		fHardwareSpecs.areaEndY = fTouchYRange;
+		TRACE("Touchpad dimensions (pre-reset): %dx%d\n", fTouchXRange, fTouchYRange);
+	} else {
+		ERROR("failed to read touch resolution: %s\n", strerror(status));
+	}
+
+	// Phase 5: Soft reset — the Windows driver does this even without
 	// config download. This clears any stale device state and ensures
 	// we start from a known baseline before applying configuration.
-	TRACE("Sending soft reset...\n");
+	TRACE("Phase 5: Sending soft reset...\n");
 	uint8 encoded[2];
 	_EncodeAddr(fT6Address, encoded);
 	uint8 resetCmd[] = { encoded[0], encoded[1], MXT_T6_CMD_SOFT_RESET };
@@ -1014,32 +1037,10 @@ MxtDevice::Initialize()
 
 	TRACE("Soft reset complete\n");
 
-	// Phase 4: Load configuration — the Windows driver validates CRC-24
-	// over config space and applies it as a fundamental step. Without
-	// config, the T9/T100 object may be in a factory default state where
-	// range registers return 0 and touch events are not reported.
-	status = _ApplyDefaultConfig();
-	if (status != B_OK) {
-		ERROR("config download failed (%s), falling back to essential "
-			"config\n", strerror(status));
-		status = _WriteEssentialConfig();
-		if (status != B_OK)
-			ERROR("essential config also failed (%s)\n", strerror(status));
-	}
-
-	// Phase 5: Read touch resolution — device is now properly configured.
-	// The Windows driver reads T9/T100 resolution from the device after
-	// config has been validated and applied. Reading before config causes
-	// 0x0 dimensions because the chip's range registers are zero in the
-	// factory default state.
-	status = _ReadTouchResolution();
-	if (status == B_OK) {
-		fHardwareSpecs.areaEndX = fTouchXRange;
-		fHardwareSpecs.areaEndY = fTouchYRange;
-		TRACE("Touchpad dimensions: %dx%d\n", fTouchXRange, fTouchYRange);
-	} else {
-		ERROR("failed to read touch resolution: %s\n", strerror(status));
-	}
+	// Phase 6: No config. The Windows driver trusts the firmware-provided
+	// configuration entirely and never writes to T7, T9 Ctrl, or T18 during
+	// initialization. If the device doesn't work, the issue is I2C
+	// communication, not missing config values.
 
 	// Start worker thread — polls T5 for touch reports
 	_StartWorker();
