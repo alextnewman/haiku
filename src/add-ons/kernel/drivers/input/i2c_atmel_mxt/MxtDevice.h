@@ -48,6 +48,21 @@
 #define MXT_DEFAULT_T7_ACTIVE	20
 #define MXT_DEFAULT_T7_IDLE		100
 
+// T9 (Multi-Touch) status flags — per atmel_mxt.h
+#define MXT_T9_UNGRIP		(1 << 0)
+#define MXT_T9_SUPPRESS		(1 << 1)
+#define MXT_T9_AMP		(1 << 2)
+#define MXT_T9_VECTOR		(1 << 3)
+#define MXT_T9_MOVE		(1 << 4)
+#define MXT_T9_RELEASE		(1 << 5)
+#define MXT_T9_PRESS		(1 << 6)
+#define MXT_T9_DETECT		(1 << 7)
+
+// T100 (Multi-Touch Screen) flags — per atmel_mxt.h
+#define MXT_T100_DETECT		BIT(7)
+#define MXT_T100_TYPE_MASK	0x70
+#define MXT_T100_TYPE_FINGER	1
+
 
 class MxtDevice {
 public:

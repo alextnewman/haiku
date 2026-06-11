@@ -389,25 +389,43 @@ MxtDevice::_ReadAndParseReport(touchpad_movement* info, bigtime_t timeout,
 		return B_OK;
 
 	// Parse touch report based on T9 or T100 format
-	uint8 fingers = reportCopy[1] & 0x0F;
-	info->buttons = (reportCopy[0] & 0x01) ? 1 : 0;
-	info->fingers = fingers;
+	// Per Windows driver (atmel.c, AtmelTPProcessMessage):
+	//   message[0] = report ID
+	//   message[1] = flags byte (detect/press/release + contact ID)
+	//   message[2+] = data fields
+
+	uint8 flags = reportCopy[1];
+	uint8 fingers = flags & 0x0F;  // contact ID from bits [3:0]
 
 	if (fHasT100) {
 		if (fCurrentReportLength >= 7) {
+			// T100 message format:
+			//   [0] report ID, [1] flags, [2-3] X (LE), [4-5] Y (LE),
+			//   [6] area, [7] amplitude
+			// Windows driver: rawx = *((uint16_t*)&message[2])
 			info->xPosition = reportCopy[2] | (reportCopy[3] << 8);
 			info->yPosition = reportCopy[4] | (reportCopy[5] << 8);
+
+			// T100 flags: bits [7]=detect, [6:4]=type
+			// Convert to touchpad buttons: detect+press = button press
+			uint8 type = (flags & 0x70) >> 4;
+			if (type == 1 || type == 2 || type == 5) {  // finger, passive stylus, glove
+				info->buttons = (flags & 0x80) ? 1 : 0;
+			}
+
+			info->zPressure = reportCopy[6];  // area as pressure proxy
+			info->fingers = fingers;
 			TRACE("T100 touch: x=%u, y=%u, fingers=%u\n",
 				info->xPosition, info->yPosition, fingers);
 		}
 	} else if (fHasT9) {
 		if (fCurrentReportLength >= 5) {
-			// T9 uses a custom 12-bit bit-packing across bytes [1-4]:
-			// byte[1]: flags (detect, press, release, etc.)
-			// byte[2]: X high nibble (bits [11:4])
-			// byte[3]: Y high nibble (bits [11:4])
-			// byte[4]: X low nibble (bits [7:4]) + Y low nibble (bits [3:0])
-			// Per Windows driver (atmel.c, AtmelTPProcessMessage)
+			// T9 message format:
+			//   [0] report ID, [1] flags, [2] X_hi, [3] Y_hi,
+			//   [4] X_lo[7:4]|Y_lo[3:0], [5] area, [6] amplitude
+			// Windows driver:
+			//   rawx = (message[2] << 4) | ((message[4] >> 4) & 0xf)
+			//   rawy = (message[3] << 4) | (message[4] & 0xf)
 			uint16_t rawX = (reportCopy[2] << 4) | ((reportCopy[4] >> 4) & 0xf);
 			uint16_t rawY = (reportCopy[3] << 4) | (reportCopy[4] & 0xf);
 
@@ -419,6 +437,15 @@ MxtDevice::_ReadAndParseReport(touchpad_movement* info, bigtime_t timeout,
 
 			info->xPosition = rawX;
 			info->yPosition = rawY;
+
+			// T9 flags: bit[7]=detect, [6]=press, [5]=release,
+			//            [4]=move, [3]=vector, [2]=amplitude,
+			//            [1]=suppress, [0]=ungrip
+			// Windows driver: press flag = button press
+			info->buttons = (flags & MXT_T9_PRESS) ? 1 : 0;
+
+			info->zPressure = reportCopy[5];  // area as pressure proxy
+			info->fingers = fingers;
 			TRACE("T9 touch: x=%u, y=%u, fingers=%u\n",
 				info->xPosition, info->yPosition, fingers);
 		}
