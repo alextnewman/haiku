@@ -34,7 +34,7 @@
 
 // T6 commands
 #define MXT_T6_CMD_RESET		0xA5
-#define MXT_T6_CMD_SOFT_RESET	0x02
+#define MXT_T6_CMD_SOFT_RESET	0x01
 
 // Bootloader unlock sequence
 #define MXT_BOOTLOADER_UNLOCK_1	0xAA

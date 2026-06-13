@@ -128,6 +128,7 @@ i2c_atmel_mxt_free(void* _cookie)
 	MxtDevice* device = (MxtDevice*)_cookie;
 	TRACE("free(%p)\n", device);
 
+	bool deleted = false;
 	mutex_lock(&sDriverLock);
 
 	if (device->IsOpen()) {
@@ -136,9 +137,17 @@ i2c_atmel_mxt_free(void* _cookie)
 		// The parent device is removed already and none of its handlers are
 		// open anymore so we can free it here
 		delete device;
+		deleted = true;
 	}
 
 	mutex_unlock(&sDriverLock);
+
+	// Always delete the cookie to match i2c_elan pattern.
+	// When IsRemoved() is true, we already deleted above.
+	// In all other cases (IsOpen() or neither), delete here to avoid leak.
+	if (!deleted)
+		delete device;
+
 	return B_OK;
 }
 
@@ -285,8 +294,14 @@ i2c_atmel_mxt_register_child_devices(void* cookie)
 
 	gDeviceList->AddDevice(device->PublishPath(), device);
 
-	sDeviceManager->publish_device(device->Parent(), pathBuffer,
+	TRACE_ALWAYS("Publishing device at: %s\n", pathBuffer);
+	status_t publishStatus = sDeviceManager->publish_device(device->Parent(), pathBuffer,
 		I2C_ATMEL_MXT_DEVICE_NAME);
+	if (publishStatus != B_OK) {
+		ERROR("failed to publish device node: %s\n", strerror(publishStatus));
+	} else {
+		TRACE_ALWAYS("Device node published successfully at: /dev/%s\n", pathBuffer);
+	}
 
 	return B_OK;
 }

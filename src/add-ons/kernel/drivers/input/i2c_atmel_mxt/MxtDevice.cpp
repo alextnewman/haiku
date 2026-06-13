@@ -71,9 +71,10 @@ MxtDevice::MxtDevice(device_node* parent, i2c_device_interface* i2c,
 	memset(fLastReportBytes, 0xFF, sizeof(fLastReportBytes));
 
 	// Semaphore for worker<->caller ping-pong.
-	// Count starts at 1: caller gets the ball first (may read stale data),
-	// then worker writes fresh data and passes it back.
-	fSemaphore = create_sem(1, "mxt report");
+	// Count starts at 0: caller blocks until worker has read data from I2C.
+	// This ensures the timeout in _WaitForReport() is actually used instead
+	// of the caller spinning with count=1 and starving the worker thread.
+	fSemaphore = create_sem(0, "mxt report");
 	if (fSemaphore < B_OK) {
 		ERROR("failed to create semaphore\n");
 		fStatus = B_ERROR;
@@ -129,42 +130,50 @@ MxtDevice::_WorkerThread(void* cookie)
 
 	uint8 msgBuffer[MXT_MSG_SIZE];
 	size_t msgSize = MIN(device->fT5MsgSize, sizeof(msgBuffer));
-	int pollCount = 0;
 
 	while (!device->fRemoved) {
-		// Acquire the semaphore — only the worker can write when it has the ball
+		// Acquire the semaphore — caller gives us the ball when it needs data.
+		// Worker sleeps here when idle; wakes only when input server calls
+		// MS_READ_TOUCHPAD ioctl. This eliminates independent polling and
+		// ensures we never overwrite a buffer the caller hasn't consumed yet.
 		acquire_sem(device->fSemaphore);
+
+		bool gotValidReport = false;
 
 		// Per spec Section 5.2 and Windows driver: when T44 is present,
 		// messages are packed contiguously starting at T44+1. The count byte
-		// is at T44. We read from T44's address with msgSize bytes to get the
-		// count + first message in one transaction. This is the key pattern:
+		// is at T44. We read (1 + msgSize) bytes from T44 to get the count
+		// byte plus the full first message in one transaction:
 		//   byte 0 = message count (T44 register)
-		//   bytes 1..N = first message data (at T44+1)
-		// Subsequent messages follow at T44+1+(i*msgSize).
-		uint8 messageCount = 0;
+		//   bytes 1..msgSize = first message (at T44+1, msgSize bytes)
+		// Subsequent messages follow at T44+1+(i*msgSize), each msgSize bytes.
 		if (device->fT44Address != 0) {
 			uint8 addr[2];
 			device->_EncodeAddr(device->fT44Address, addr);
+			// Read count byte + full first message in one transaction.
+			size_t countAndMsgSize = MIN(1 + msgSize, sizeof(msgBuffer));
 			status_t countStatus = device->_FetchBuffer(addr, sizeof(addr),
-				msgBuffer, msgSize);
+				msgBuffer, countAndMsgSize);
 			if (countStatus == B_OK) {
-				messageCount = msgBuffer[0];  // byte 0 = count
+				uint8 messageCount = msgBuffer[0];  // byte 0 = count
 
 				// Process first message (at offset 1, i.e. T44+1)
 				if (messageCount > 0 && messageCount < 0xFF) {
 					uint8 reportID = msgBuffer[1];
-					if (reportID != MXT_REPORT_ID_INVALID) {
-						bool changed = memcmp(msgBuffer + 1, device->fLastReportBytes, 5) != 0;
+					if (reportID != MXT_REPORT_ID_INVALID && reportID != 0) {
+						bool changed = memcmp(msgBuffer + 1, device->fLastReportBytes,
+								msgSize) != 0;
 						if (changed) {
-							TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
+							TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x "
+								"0x%02x 0x%02x]\n",
 								reportID, msgBuffer[1], msgBuffer[2], msgBuffer[3],
 								msgBuffer[4], msgBuffer[5]);
-							memcpy(device->fLastReportBytes, msgBuffer + 1, 5);
+							memcpy(device->fLastReportBytes, msgBuffer + 1, msgSize);
 						}
-						device->fCurrentReportLength = (int)MIN(msgSize - 1, sizeof(device->fCurrentReport));
+						device->fCurrentReportLength = (int)MIN(msgSize, sizeof(device->fCurrentReport));
 						memcpy(device->fCurrentReport, msgBuffer + 1, device->fCurrentReportLength);
 						device->fReportStatus = B_OK;
+						gotValidReport = true;
 					}
 
 					// Read remaining messages: each is msgSize bytes, packed at
@@ -180,21 +189,29 @@ MxtDevice::_WorkerThread(void* cookie)
 							if (nextReportID == MXT_REPORT_ID_INVALID)
 								break;  // terminator reached
 
-							bool changed = memcmp(msgBuffer, device->fLastReportBytes, 5) != 0;
-							if (changed) {
-								TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
-									nextReportID, msgBuffer[0], msgBuffer[1], msgBuffer[2],
-									msgBuffer[3], msgBuffer[4]);
-								memcpy(device->fLastReportBytes, msgBuffer, 5);
+							if (nextReportID != 0) {
+								bool changed = memcmp(msgBuffer, device->fLastReportBytes,
+										msgSize) != 0;
+								if (changed) {
+									TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x "
+										"0x%02x 0x%02x 0x%02x]\n",
+										nextReportID, msgBuffer[0], msgBuffer[1],
+										msgBuffer[2], msgBuffer[3], msgBuffer[4]);
+									memcpy(device->fLastReportBytes, msgBuffer, msgSize);
+								}
+								device->fCurrentReportLength = (int)MIN(msgSize, sizeof(device->fCurrentReport));
+								memcpy(device->fCurrentReport, msgBuffer, device->fCurrentReportLength);
+								device->fReportStatus = B_OK;
+								gotValidReport = true;
 							}
-							device->fCurrentReportLength = (int)MIN(msgSize, sizeof(device->fCurrentReport));
-							memcpy(device->fCurrentReport, msgBuffer, device->fCurrentReportLength);
-							device->fReportStatus = B_OK;
+						} else {
+							ERROR("T44 message %u I2C read failed: %s\n", i, strerror(readStatus));
 						}
 					}
 				}
 			} else {
 				ERROR("T44 I2C read failed: %s\n", strerror(countStatus));
+				device->fReportStatus = B_IO_ERROR;
 			}
 		} else {
 			// No T44 — poll T5 directly (fallback path).
@@ -204,32 +221,34 @@ MxtDevice::_WorkerThread(void* cookie)
 				msgSize);
 			if (status == B_OK) {
 				uint8 reportID = msgBuffer[0];
-				if (reportID != MXT_REPORT_ID_INVALID) {
-					bool changed = memcmp(msgBuffer, device->fLastReportBytes, 5) != 0;
+				if (reportID != MXT_REPORT_ID_INVALID && reportID != 0) {
+					bool changed = memcmp(msgBuffer, device->fLastReportBytes,
+							msgSize) != 0;
 					if (changed) {
-						TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
+						TRACE("Got report: ID=0x%02x, bytes=[0x%02x 0x%02x 0x%02x "
+							"0x%02x 0x%02x]\n",
 							reportID, msgBuffer[0], msgBuffer[1], msgBuffer[2],
 							msgBuffer[3], msgBuffer[4]);
-						memcpy(device->fLastReportBytes, msgBuffer, 5);
+						memcpy(device->fLastReportBytes, msgBuffer, msgSize);
 					}
 					device->fCurrentReportLength = (int)MIN(msgSize, sizeof(device->fCurrentReport));
 					memcpy(device->fCurrentReport, msgBuffer, device->fCurrentReportLength);
 					device->fReportStatus = B_OK;
+					gotValidReport = true;
 				}
 			} else {
 				ERROR("T5 poll I2C read failed: %s\n", strerror(status));
+				device->fReportStatus = B_IO_ERROR;
 			}
 		}
 
-		if (pollCount < 10) {
-			snooze(10000);  // 10ms between polls when idle
-		} else {
-			snooze(50000);  // 50ms when persistently idle
-		}
-		pollCount++;
-
-		// Release the semaphore — caller can now read and pass the ball back
-		release_sem(device->fSemaphore);
+		// Only release the semaphore when we have valid data for the caller.
+		// If I2C failed or no touch event was present, keep the semaphore
+		// acquired — the caller will block with timeout and retry on next
+		// ioctl call. This prevents flooding the input server with empty
+		// reports and ensures fCurrentReport is only read when valid.
+		if (gotValidReport)
+			release_sem(device->fSemaphore);
 	}
 
 	return B_OK;
@@ -267,11 +286,15 @@ MxtDevice::Control(uint32 op, void* buffer, size_t length)
 			TRACE("MS_IS_TOUCHPAD\n");
 			if (buffer == NULL)
 				return B_OK;
+			TRACE_ALWAYS("MS_IS_TOUCHPAD: areaEndX=%u, areaEndY=%u, edgeMotionWidth=%u\n",
+				fHardwareSpecs.areaEndX, fHardwareSpecs.areaEndY,
+				fHardwareSpecs.edgeMotionWidth);
 			return user_memcpy(buffer, &fHardwareSpecs, sizeof(fHardwareSpecs));
 
 		case MS_READ_TOUCHPAD:
 		{
 			touchpad_read read;
+			memset(&read, 0, sizeof(read));
 			int zeroReportCount = 0;
 			if (length < sizeof(touchpad_read))
 				return B_BUFFER_OVERFLOW;
@@ -295,6 +318,10 @@ MxtDevice::Control(uint32 op, void* buffer, size_t length)
 					return B_BAD_ADDRESS;
 				}
 
+				TRACE_ALWAYS("MS_READ_TOUCHPAD returning: event=%d, x=%" B_PRIu32
+					" y=%" B_PRIu32 " btn=%" B_PRIu8 "\n",
+					read.event, read.u.touchpad.xPosition,
+					read.u.touchpad.yPosition, read.u.touchpad.buttons);
 				return result;
 			}
 		}
@@ -386,7 +413,14 @@ MxtDevice::_ReadAndParseReport(touchpad_movement* info, bigtime_t timeout,
 	memset(info, 0, sizeof(*info));
 
 	if (reportCopy[0] == 0 || reportCopy[0] == 0xFF)
-		return B_OK;
+		return B_BUSY;
+
+	TRACE_ALWAYS("MXT report: ID=0x%02x flags=0x%02x "
+		"x=%" B_PRIu32 " y=%" B_PRIu32 " btn=%" B_PRIu8 " "
+		"press=%" B_PRIu8 " fingers=0x%" B_PRIx32 "\n",
+		reportCopy[0], reportCopy[1],
+		info->xPosition, info->yPosition,
+		info->buttons, info->zPressure, info->fingers);
 
 	// Parse touch report based on T9 or T100 format
 	// Per Windows driver (atmel.c, AtmelTPProcessMessage):
@@ -429,11 +463,15 @@ MxtDevice::_ReadAndParseReport(touchpad_movement* info, bigtime_t timeout,
 			uint16_t rawX = (reportCopy[2] << 4) | ((reportCopy[4] >> 4) & 0xf);
 			uint16_t rawY = (reportCopy[3] << 4) | (reportCopy[4] & 0xf);
 
-			// Scale down from 12-bit if range < 1024 (Windows driver logic)
-			if (fTouchXRange < 1024)
-				rawX >>= 2;
-			if (fTouchYRange < 1024)
-				rawY >>= 2;
+			// Scale raw 12-bit coordinates to the hardware's actual range.
+			// The X/Y Range registers (read during init) tell us the maximum
+			// valid coordinate value. We clamp to the range so the output
+			// matches fHardwareSpecs.areaEndX/Y exactly, which the MovementMaker
+			// uses to compute deltas.
+			if (fTouchXRange > 0 && rawX > fTouchXRange)
+				rawX = fTouchXRange;
+			if (fTouchYRange > 0 && rawY > fTouchYRange)
+				rawY = fTouchYRange;
 
 			info->xPosition = rawX;
 			info->yPosition = rawY;
@@ -1064,10 +1102,19 @@ MxtDevice::Initialize()
 
 	TRACE("Soft reset complete\n");
 
-	// Phase 6: No config. The Windows driver trusts the firmware-provided
-	// configuration entirely and never writes to T7, T9 Ctrl, or T18 during
-	// initialization. If the device doesn't work, the issue is I2C
-	// communication, not missing config values.
+	// Phase 6: Apply essential configuration. The Windows driver writes
+	// T9 Ctrl=0x83 (enables DETECT + PRESS detection) in its boot timer
+	// callback, which fires 200ms after the soft reset. We replicate this
+	// by waiting a short time for the device to exit reset state, then
+	// writing the essential registers. This is critical — without T9 Ctrl
+	// = 0x83 the controller generates no touch messages.
+	TRACE("Phase 6: Applying essential configuration...\n");
+	snooze(10000); // 10ms delay for device to exit reset state
+	status = _WriteEssentialConfig();
+	if (status != B_OK) {
+		ERROR("failed to apply essential config\n");
+		// Non-fatal — continue anyway, firmware may have set reasonable defaults
+	}
 
 	// Start worker thread — polls T5 for touch reports
 	_StartWorker();
