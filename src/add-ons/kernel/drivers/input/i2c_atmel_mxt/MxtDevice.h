@@ -6,6 +6,8 @@
 #define _I2C_ATMEL_MXT_DEVICE_H
 
 
+#include <condition_variable.h>
+
 #include <i2c.h>
 #include <keyboard_mouse_driver.h>
 
@@ -123,7 +125,7 @@ private:
 			uint8					_ReportIDMinAt(size_t index) const;
 			uint8					_ReportIDMaxAt(size_t index) const;
 
-			// Worker thread — reads T5 in a loop, ping-pong with caller via semaphore
+			// Worker thread — reads T5 in a loop, signals caller via report semaphore
 			static int32			_WorkerThread(void* cookie);
 			void				_StartWorker();
 			void				_StopWorker();
@@ -142,10 +144,12 @@ private:
 			i2c_device			fI2CCookie;
 
 			status_t			fReportStatus;
-			uint8				fCurrentReport[MXT_MSG_SIZE];
+			volatile uint8		fCurrentReport[MXT_MSG_SIZE]; // shared outbox — only visible while caller holds semaphore
 			int					fCurrentReportLength;
 
-			sem_id				fSemaphore;
+			// Worker's internal buffer — always written. Swapped to outbox
+			// when caller signals ready via fReadySem.
+			volatile uint8		fWorkerBuffer[MXT_MSG_SIZE];
 
 			touchpad_specs			fHardwareSpecs;
 
@@ -155,6 +159,8 @@ private:
 			bool				fHighPrecision;
 			bool				fHasT9;
 			bool				fHasT100;
+			sem_id				fReadySem;	// owned by caller: release = "I want data"
+			sem_id				fDataSem;	// owned by worker: release = "data in outbox"
 			uint8				fLastReportBytes[5]; // track changes for tracing
 			uint16				fT9Address;
 			uint8				fT9ReportIDMin;
@@ -181,6 +187,12 @@ private:
 			int32				fTouchSlots;
 
 			thread_id				fWorkerThread;
+			thread_id				fPanicTimerThread;
+
+			// KDL timebomb — wakes 120 seconds after init, drops into KDL
+			static int32			_PanicTimerThread(void* cookie);
+			void				_StartPanicTimer();
+			void				_StopPanicTimer();
 
 	};
 
