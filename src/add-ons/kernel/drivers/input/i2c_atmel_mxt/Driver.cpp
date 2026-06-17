@@ -282,7 +282,7 @@ i2c_atmel_mxt_register_child_devices(void* cookie)
 	int32 index = 0;
 	char pathBuffer[B_DEV_NAME_LENGTH];
 	while (true) {
-		sprintf(pathBuffer, "input/mouse/" DEVICE_PATH_SUFFIX "/%" B_PRId32, index++);
+		sprintf(pathBuffer, "input/touchpad/" DEVICE_PATH_SUFFIX "/%" B_PRId32, index++);
 		if (gDeviceList->FindDevice(pathBuffer) == NULL) {
 			// This name is still free, use it
 			device->SetPublishPath(strdup(pathBuffer));
