@@ -1,36 +1,38 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ *
+ * Authors:
+ *		Alex Newman
  */
 
-//! ChromeOS EC keyboard driver -- ACPI-bound interrupt helper for the 8042-class
-//! interface emulated by the ChromeOS Embedded Controller (WINKY / Chromebook 2).
+//! ChromeOS EC keyboard driver -- native driver for the 8042-class interface
+//! emulated by the ChromeOS Embedded Controller (WINKY / Chromebook 2).
 
 
 #include "Driver.h"
 
-// Reuse the PS/2 set-1 keycode map (translated mode, identical protocol).
+// Reuse the PS/2 set-1 keycode map (identical translated protocol).
 #include "ATKeymap.h"
 
 // ACPICA full struct definitions (C++ naming: Type, Data, etc.).
 #include "acpi.h"
 
 #include <KernelExport.h>
+#include <arch/int.h>
 #include <device_manager.h>
 #include <new>
 #include <stdio.h>
 #include <string.h>
 
-#include <arch/int.h>
 
 
-//	#pragma mark -- globals
 
 
 static device_manager_info* sDeviceManager;
 
 
-//	#pragma mark -- _CRS resource walk
+
 
 
 struct crs_context {
@@ -44,7 +46,9 @@ struct crs_context {
 static acpi_status
 _crs_callback(ACPI_RESOURCE* res, void* context)
 {
-	crs_context* crs = (crs_context*)context;
+	crs_context* crs = static_cast<crs_context*>(context);
+
+	dprintf("cros_ec_kbd: _CRS resource type %d\n", res->Type);
 
 	if (res->Type == ACPI_RESOURCE_TYPE_EXTENDED_IRQ) {
 		crs->irq = res->Data.ExtendedIrq.Interrupts[0];
@@ -53,6 +57,13 @@ _crs_callback(ACPI_RESOURCE* res, void* context)
 			crs->irqFlags |= B_EDGE_TRIGGERED;
 		else
 			crs->irqFlags |= B_LEVEL_TRIGGERED;
+		if (res->Data.ExtendedIrq.Polarity == 0)
+			crs->irqFlags |= B_HIGH_ACTIVE_POLARITY;
+		else
+			crs->irqFlags |= B_LOW_ACTIVE_POLARITY;
+		dprintf("cros_ec_kbd: _CRS ExtendedIRQ: irq=%d, triggering=%d, polarity=%d, flags=0x%x\n",
+			crs->irq, res->Data.ExtendedIrq.Triggering,
+			res->Data.ExtendedIrq.Polarity, crs->irqFlags);
 	} else if (res->Type == ACPI_RESOURCE_TYPE_IRQ) {
 		crs->irq = res->Data.Irq.Interrupts[0];
 		crs->irqFlags = 0;
@@ -62,13 +73,11 @@ _crs_callback(ACPI_RESOURCE* res, void* context)
 			crs->irqFlags |= B_LEVEL_TRIGGERED;
 	} else if (res->Type == ACPI_RESOURCE_TYPE_ADDRESS16
 		|| res->Type == ACPI_RESOURCE_TYPE_ADDRESS32) {
-		// Extract I/O port base addresses from decoded address resources.
-		// Disambiguate by value: 0x60 = data, 0x64 = command/status.
 		uint16 base;
 		if (res->Type == ACPI_RESOURCE_TYPE_ADDRESS16)
 			base = res->Data.Address16.Address.Minimum;
 		else
-			base = (uint16)res->Data.Address32.Address.Minimum;
+			base = static_cast<uint16>(res->Data.Address32.Address.Minimum);
 
 		if (base == 0x60)
 			crs->dataPort = base;
@@ -80,48 +89,234 @@ _crs_callback(ACPI_RESOURCE* res, void* context)
 }
 
 
-//	#pragma mark -- scan code decoder
 
-//! Decode a set-1 translated scan code byte and enqueue a raw_key_info event.
-//! Reuses the PS/2 ATKeycodeMap (identical protocol).
-//!
-//! Handles E0/E1 extended prefixes, make/break encoding, and the Pause/Break
-//! long sequence.  Thread-safe: called exclusively from the ISR context; ring
-//! buffer writes are not locked here (ISR has exclusive access until userland
-//! reads).
 
-void
-cros_ec_decode_byte(driver_cookie* d, uint8 byte)
+
+static status_t
+_kbc_wait_writable()
 {
-	// E0 prefix -- next byte is an extended key.
-	if (byte == kExtendedKey0) {
-		d->fExtended0 = true;
+	bigtime_t start = system_time();
+	while (system_time() - start < kTimeoutCtrl) {
+		if ((kbc_read_status() & kStatusInputBufferFull) == 0)
+			return B_OK;
+		snooze(kPollDelayUs);
+	}
+	return B_TIMED_OUT;
+}
+
+
+static status_t
+_kbc_wait_readable()
+{
+	bigtime_t start = system_time();
+	while (system_time() - start < kTimeoutCtrl) {
+		if ((kbc_read_status() & kStatusOutputBufferFull) != 0)
+			return B_OK;
+		snooze(kPollDelayUs);
+	}
+	return B_TIMED_OUT;
+}
+
+
+static status_t
+_kbc_drain()
+{
+	for (uint32 i = 0; i < kDrainLimit; i++) {
+		if ((kbc_read_status() & kStatusOutputBufferFull) == 0)
+			return B_OK;
+		kbc_read_data();
+		snooze(kPollDelayUs);
+	}
+	return B_IO_ERROR;
+}
+
+
+static status_t
+_kbc_command(uint8 cmd, const uint8* params, size_t paramCount,
+	uint8* response, size_t responseCount)
+{
+	status_t status;
+
+	status = _kbc_wait_writable();
+	if (status != B_OK)
+		return status;
+	kbc_write_command(cmd);
+
+	for (size_t i = 0; i < paramCount; i++) {
+		status = _kbc_wait_writable();
+		if (status != B_OK)
+			return status;
+		kbc_write_data(params[i]);
+	}
+
+	for (size_t i = 0; i < responseCount; i++) {
+		status = _kbc_wait_readable();
+		if (status != B_OK)
+			return status;
+		response[i] = kbc_read_data();
+	}
+
+	return B_OK;
+}
+
+
+static status_t
+_kbc_read_stable_config(uint8* config)
+{
+	//! Read config byte until two consecutive reads agree (§15.11).
+	uint8 last = 0xFF;
+
+	for (uint32 i = 0; i < kConfigStableReads; i++) {
+		uint8 current;
+		status_t status = _kbc_command(kCtrlReadConfig, NULL, 0, &current, 1);
+		if (status != B_OK)
+			return status;
+		if (current == last) {
+			*config = current;
+			return B_OK;
+		}
+		last = current;
+	}
+
+	//! Never stabilized; return the last value anyway.
+	*config = last;
+	return B_OK;
+}
+
+
+
+
+
+static status_t
+_kbc_dev_byte(driver_cookie* d, uint8 byte, bigtime_t ackTimeout)
+{
+	//! Before IRQ is installed, poll directly (no ISR to steal bytes).
+	//! After IRQ install, use command mode + semaphore so the ISR routes
+	//! ACK/Resend to us instead of the decoder.
+
+	bool useISR = d->fIRQInstalled;
+
+	if (useISR) {
+		d->fCommandMode = true;
+	}
+
+	for (uint32 attempt = 0; attempt < 2; attempt++) {
+		status_t status = _kbc_wait_writable();
+		if (status != B_OK) {
+			if (useISR)
+				d->fCommandMode = false;
+			return status;
+		}
+		kbc_write_data(byte);
+
+		if (useISR) {
+			//! Wait for ISR to capture ACK/Resend via semaphore.
+			status = acquire_sem_etc(d->fCommandSem, 1, B_CAN_INTERRUPT,
+			 ackTimeout);
+			if (status != B_OK) {
+				d->fCommandMode = false;
+				return status;
+			}
+			uint8 resp = d->fCommandByte;
+			if (resp == kRespAck) {
+				d->fCommandMode = false;
+				return B_OK;
+			}
+			if (resp == kRespResend)
+				continue;	// retry this byte
+			d->fCommandMode = false;
+			return B_IO_ERROR;
+		}
+
+		//! Direct polling mode (pre-IRQ init).
+		bigtime_t start = system_time();
+		while (system_time() - start < ackTimeout) {
+			if ((kbc_read_status() & kStatusOutputBufferFull) != 0) {
+				uint8 resp = kbc_read_data();
+				if (resp == kRespAck)
+					return B_OK;
+				if (resp == kRespResend)
+					break;	// retry this byte
+				return B_IO_ERROR;
+			}
+			snooze(kPollDelayUs);
+		}
+	}
+
+	if (useISR)
+		d->fCommandMode = false;
+	return B_TIMED_OUT;
+}
+
+
+static status_t
+_kbc_dev_response(driver_cookie* d, uint8* outByte, bigtime_t timeout)
+{
+	d->fCommandMode = true;
+
+	status_t status = acquire_sem_etc(d->fCommandSem, 1, B_CAN_INTERRUPT,
+		timeout);
+	d->fCommandMode = false;
+	if (status != B_OK)
+		return status;
+
+	*outByte = d->fCommandByte;
+	return B_OK;
+}
+
+
+//! Direct-polling response wait (used during init, before IRQ is armed).
+static status_t
+_kbc_dev_response_direct(driver_cookie* d, uint8* outByte, bigtime_t timeout)
+{
+	(void)d;
+	bigtime_t start = system_time();
+	while (system_time() - start < timeout) {
+		if ((kbc_read_status() & kStatusOutputBufferFull) != 0) {
+			*outByte = kbc_read_data();
+			return B_OK;
+		}
+		snooze(kPollDelayUs);
+	}
+	return B_TIMED_OUT;
+}
+
+
+
+
+
+static void
+_cros_ec_decode_byte(driver_cookie* d, uint8 byte)
+{
+	// §11.4: E0 prefix -- one-byte extended code.
+	if (byte == kPrefixE0) {
+		d->fExtendedMode = 1;
 		return;
 	}
 
-	// E1 prefix -- Pause/Break long sequence.
-	if (byte == kExtendedKey1) {
-		d->fExtended1 = true;
+	// §11.4: E1 prefix -- Pause/Break long sequence.
+	if (byte == kPrefixE1) {
+		d->fExtendedMode = 2;
 		d->fPauseSeqIndex = 0;
 		return;
 	}
 
-	bool isKeyDown = (byte & 0x80) == 0;
-	uint8 code = byte & 0x7f;
+	// §15.12: Tolerate stray ACK/Resend in the stream.
+	if (byte == kRespAck || byte == kRespResend)
+		return;
 
-	// Pause/Break sequence: E1 1D 45 ... E1 1D 45
-	if (d->fExtended1) {
+	// Pause/Break long sequence: E1 1D 45.
+	if (d->fExtendedMode == 2) {
 		static const uint8 kPauseSeq[] = { 0x1D, 0x45 };
-		if (code == kPauseSeq[d->fPauseSeqIndex]) {
+		if (byte == kPauseSeq[d->fPauseSeqIndex]) {
 			d->fPauseSeqIndex++;
-			if (d->fPauseSeqIndex == 2) {
-				// Full sequence received -- emit Pause.
-				d->fExtended1 = false;
+			if (d->fPauseSeqIndex >= 2) {
+				d->fExtendedMode = 0;
 				d->fPauseSeqIndex = 0;
 
 				raw_key_info keyInfo;
 				keyInfo.timestamp = system_time();
-				keyInfo.keycode = kPauseKey;
+				keyInfo.keycode = kPauseMake;
 				keyInfo.is_keydown = true;
 
 				int32 next = (d->fKeyRingTail + 1) % kKeyRingSize;
@@ -132,28 +327,88 @@ cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 				}
 			}
 		} else {
-			// Sequence broken -- reset.
-			d->fExtended1 = false;
+			d->fExtendedMode = 0;
 			d->fPauseSeqIndex = 0;
 		}
 		return;
 	}
 
-	// Extended key (E0 prefix consumed).
-	if (d->fExtended0) {
-		code |= 0x80;	// high bit selects extended entries in ATKeycodeMap
-		d->fExtended0 = false;
+	// §11.2: make/break encoding for set 1.
+	bool isRelease = (byte & 0x80) != 0;
+	uint8 code = byte & 0x7F;
+
+	// §11.7: Spontaneous reset detection -- 0xAA outside a command
+	// transaction means the device reset itself.
+	if (code == 0xAA && !isRelease) {
+		d->fDecodingEnabled = false;
+		d->fNeedReinit = true;
+		d->fExtendedMode = 0;
+		d->fIsRelease = false;
+		d->fEventCV.NotifyOne();
+		return;
+	}
+
+	// §11.5: Response-collision disambiguation.
+	// Track per-code make/break to distinguish key releases from protocol bytes.
+	if (!isRelease) {
+		// Make seen -- set the tracking bit.
+		switch (code) {
+			case kCollisionFA:	d->fCollisionFA = true;	break;
+			case kCollisionFE:	d->fCollisionFE = true;	break;
+			case kCollisionAA:	d->fCollisionAA = true;	break;
+			case kCollisionFF:	d->fCollisionFF = true;	break;
+			case kCollisionF1:	d->fCollisionF1 = true;	break;
+			case kCollisionF2:	d->fCollisionF2 = true;	break;
+		}
+	} else {
+		// Break seen -- clear the tracking bit, but only treat as a release
+		// if we previously saw a make (or if it's an extended key, which is
+		// never reinterpreted as protocol).
+		bool wasMade = false;
+		switch (code) {
+			case kCollisionFA:	wasMade = d->fCollisionFA;	d->fCollisionFA = false;	break;
+			case kCollisionFE:	wasMade = d->fCollisionFE;	d->fCollisionFE = false;	break;
+			case kCollisionAA:	wasMade = d->fCollisionAA;	d->fCollisionAA = false;	break;
+			case kCollisionFF:	wasMade = d->fCollisionFF;	d->fCollisionFF = false;	break;
+			case kCollisionF1:	wasMade = d->fCollisionF1;	d->fCollisionF1 = false;	break;
+			case kCollisionF2:	wasMade = d->fCollisionF2;	d->fCollisionF2 = false;	break;
+		}
+		// Extended-prefixed bytes are never reinterpreted as protocol.
+		if (!wasMade && d->fExtendedMode == 0)
+			return;
+	}
+
+	// §11.4: 0xF0 break prefix (set 2/3 artifact -- tolerate in translated).
+	if (code == 0xF0) {
+		d->fIsRelease = true;
+		d->fExtendedMode = 0;
+		return;
+	}
+
+	// §11.4: 0xFF = overrun / "too many keys".
+	if (code == 0xFF) {
+		d->fExtendedMode = 0;
+		return;
+	}
+
+	// Extended key: E0 prefix consumed, set high bit for ATKeycodeMap.
+	if (d->fExtendedMode == 1) {
+		code |= 0x80;
+		d->fExtendedMode = 0;
 	}
 
 	// Ignore bytes that can't be indexed into the keymap.
-	if (code == 0 || code > B_COUNT_OF(kATKeycodeMap))
+	if (code == 0 || code > B_COUNT_OF(kATKeycodeMap)) {
+		d->fExtendedMode = 0;
+		d->fIsRelease = false;
 		return;
+	}
 
 	// Enqueue key event.
 	raw_key_info keyInfo;
 	keyInfo.timestamp = system_time();
 	keyInfo.keycode = kATKeycodeMap[code - 1];
-	keyInfo.is_keydown = isKeyDown;
+	keyInfo.is_keydown = !isRelease && !d->fIsRelease;
 
 	int32 next = (d->fKeyRingTail + 1) % kKeyRingSize;
 	if (next != d->fKeyRingHead) {
@@ -161,40 +416,209 @@ cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 		d->fKeyRingTail = next;
 		d->fEventCV.NotifyOne();
 	}
+
+	d->fExtendedMode = 0;
+	d->fIsRelease = false;
 }
 
 
-//	#pragma mark -- ISR
+
 
 
 static int32
 cros_ec_interrupt(void* data)
 {
-	driver_cookie* d = (driver_cookie*)data;
+	driver_cookie* d = static_cast<driver_cookie*>(data);
 
 	bool serviced = false;
 
-	// Edge-triggered IRQ: drain all pending bytes while OBF is set.
-	while (kbc_read_status(d) & kStatusOutputBufferFull) {
-		uint8 status = kbc_read_status(d);
+	// §12.2: Edge-triggered IRQ -- drain all pending bytes while OBF is set.
+	while ((kbc_read_status() & kStatusOutputBufferFull) != 0) {
+		uint8 status = kbc_read_status();
 		if ((status & kStatusOutputBufferFull) == 0)
 			break;
 
-		uint8 byte = kbc_read_data(d);
+		uint8 byte = kbc_read_data();
 		serviced = true;
 
-		// Discard auxiliary data (no PS/2 mouse on WINKY).
-		if (status & kStatusAuxiliaryData)
+		// Discard auxiliary data (no aux device on WINKY, §15.5).
+		if ((status & kStatusAuxiliaryData) != 0)
 			continue;
 
-		cros_ec_decode_byte(d, byte);
+		// Command mode: ISR routes byte to the command state machine (§8.1).
+		if (d->fCommandMode) {
+			d->fCommandByte = byte;
+			release_sem_etc(d->fCommandSem, 1, B_DO_NOT_RESCHEDULE);
+			continue;
+		}
+
+		// Normal mode: decode scan code and enqueue key event.
+		if (d->fDecodingEnabled)
+			_cros_ec_decode_byte(d, byte);
 	}
 
 	return serviced ? B_HANDLED_INTERRUPT : B_UNHANDLED_INTERRUPT;
 }
 
 
-//	#pragma mark -- driver module
+
+
+
+static status_t
+_bring_up_device(driver_cookie* d)
+{
+	TRACE("cros_ec_kbd: bringing up device\n");
+
+	// All device commands use direct polling (IRQ not yet armed for keyboard).
+	uint8 resp;
+
+	// Device reset.
+	_kbc_dev_byte(d, kDevReset, kTimeoutResetAck);
+	_kbc_dev_response_direct(d, &resp, kTimeoutResetBat);
+
+	// Device identify (tolerate failure, §15.9).
+	_kbc_dev_byte(d, kDevIdentify, kTimeoutDevAck);
+	for (int i = 0; i < 2; i++)
+		_kbc_dev_response_direct(d, &resp, kTimeoutDevResp);
+
+	// Select scan-code set 2 at device (controller translates to set 1).
+	_kbc_dev_byte(d, kDevScanCodeSet, kTimeoutDevAck);
+	_kbc_dev_byte(d, 2, kTimeoutDevAck);
+
+	// Indicators off.
+	_kbc_dev_byte(d, kDevSetIndicators, kTimeoutDevAck);
+	_kbc_dev_byte(d, 0x00, kTimeoutDevAck);
+
+	// Fastest auto-repeat.
+	_kbc_dev_byte(d, kDevSetAutoRepeat, kTimeoutDevAck);
+	_kbc_dev_byte(d, 0x00, kTimeoutDevAck);
+
+	// Enable scanning (bytes arrive immediately).
+	_kbc_dev_byte(d, kDevEnableScanning, kTimeoutDevAck);
+	d->fScanningEnabled = true;
+
+	// Drain anything accumulated during bring-up.
+	_kbc_drain();
+
+	// Arm keyboard interrupt and enable ISR decoding.
+	uint8 config = d->fInitialConfigByte;
+	config &= ~kConfigKbdPortDisable;
+	config |= kConfigKeyboardIntEnable;
+	config |= kConfigTranslationEnable;
+	config |= kConfigAuxPortDisable;
+	_kbc_command(kCtrlWriteConfig, &config, 1, NULL, 0);
+
+	d->fDecodingEnabled = true;
+
+	TRACE("cros_ec_kbd: device up\n");
+	return B_OK;
+}
+
+
+static void
+_tear_down_device(driver_cookie* d)
+{
+	TRACE("cros_ec_kbd: tearing down device\n");
+
+	// Disable keyboard interrupt first (stops new interrupts).
+	uint8 config = d->fInitialConfigByte;
+	config &= ~kConfigKeyboardIntEnable;
+	_kbc_command(kCtrlWriteConfig, &config, 1, NULL, 0);
+
+	// Disable scanning via direct polling.
+	if (d->fScanningEnabled) {
+		_kbc_dev_byte(d, kDevDisableScanning, kTimeoutDevAck);
+		d->fScanningEnabled = false;
+	}
+
+	// Reset decoder state so a stale partial sequence doesn't corrupt next use.
+	d->fDecodingEnabled = false;
+	d->fExtendedMode = 0;
+	d->fIsRelease = false;
+	d->fPauseSeqIndex = 0;
+
+	// Drain anything left in the output buffer.
+	_kbc_drain();
+
+	TRACE("cros_ec_kbd: device down\n");
+}
+
+
+static status_t
+_reinit_device(driver_cookie* d)
+{
+	TRACE("cros_ec_kbd: re-initializing device\n");
+
+	// Reset decoder state.
+	d->fExtendedMode = 0;
+	d->fIsRelease = false;
+	d->fPauseSeqIndex = 0;
+	d->fCollisionFA = false;
+	d->fCollisionFE = false;
+	d->fCollisionAA = false;
+	d->fCollisionFF = false;
+	d->fCollisionF1 = false;
+	d->fCollisionF2 = false;
+
+	// Disable scanning first.
+	_kbc_dev_byte(d, kDevDisableScanning, kTimeoutDevAck);
+	d->fScanningEnabled = false;
+
+	// Device reset.
+	_kbc_dev_byte(d, kDevReset, kTimeoutResetAck);
+	// Consume self-test result (non-fatal).
+	uint8 resp;
+	_kbc_dev_response(d, &resp, kTimeoutResetBat);
+
+	// Select scan-code set 2 at device (controller translates to set 1).
+	_kbc_dev_byte(d, kDevScanCodeSet, kTimeoutDevAck);
+	_kbc_dev_byte(d, 2, kTimeoutDevAck);
+
+	// Indicators off.
+	_kbc_dev_byte(d, kDevSetIndicators, kTimeoutDevAck);
+	_kbc_dev_byte(d, 0x00, kTimeoutDevAck);
+
+	// Auto-repeat (use stored rate).
+	static const uint16 kRateTable[] = {
+		33, 37, 42, 46, 50, 54, 58, 63, 67, 75,
+		83, 92, 100, 109, 116, 125, 133, 149, 167,
+		182, 200, 217, 232, 250, 270, 303, 333,
+		370, 400, 435, 470, 500
+	};
+
+	uint8 rateIndex = 31;
+	for (int32 i = 0; i < 32; i++) {
+		if (d->fRepeatRate <= kRateTable[i]) {
+			rateIndex = static_cast<uint8>(i);
+			break;
+		}
+	}
+
+	uint8 delayIndex = 0;
+	if (d->fRepeatDelay >= 1000000)
+		delayIndex = 3;
+	else if (d->fRepeatDelay >= 750000)
+		delayIndex = 2;
+	else if (d->fRepeatDelay >= 500000)
+		delayIndex = 1;
+
+	uint8 param = rateIndex | (delayIndex << 5);
+	_kbc_dev_byte(d, kDevSetAutoRepeat, kTimeoutDevAck);
+	_kbc_dev_byte(d, param, kTimeoutDevAck);
+
+	// Drain anything accumulated during re-init.
+	_kbc_drain();
+
+	// Enable scanning (last step).
+	_kbc_dev_byte(d, kDevEnableScanning, kTimeoutDevAck);
+	d->fScanningEnabled = true;
+	d->fDecodingEnabled = true;
+	d->fNeedReinit = false;
+
+	TRACE("cros_ec_kbd: device re-initialized\n");
+	return B_OK;
+}
+
 
 
 static float
@@ -219,7 +643,7 @@ cros_ec_supports_device(device_node* parent)
 	const char* hid;
 	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &hid,
 			false) == B_OK && hid != NULL) {
-		if (strcmp(hid, ACPI_HID_CROS_EC_KBD) == 0)
+		if (strcmp(hid, kACPIHID) == 0)
 			return 0.8f;
 	}
 
@@ -227,8 +651,8 @@ cros_ec_supports_device(device_node* parent)
 	const char* cid;
 	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_CID_ITEM, &cid,
 			false) == B_OK && cid != NULL) {
-		if (strcmp(cid, ACPI_CID_PNP0303) == 0
-			|| strcmp(cid, ACPI_CID_PNP030B) == 0) {
+		if (strcmp(cid, kACPICIDPnP0303) == 0
+			|| strcmp(cid, kACPICIDPnP030B) == 0) {
 			return 0.5f;
 		}
 	}
@@ -246,7 +670,7 @@ cros_ec_register_device(device_node* parent)
 		{ NULL }
 	};
 
-	return sDeviceManager->register_node(parent, CROS_EC_KBD_DRIVER_NAME,
+	return sDeviceManager->register_node(parent, kDriverModuleName,
 		attrs, NULL, NULL);
 }
 
@@ -260,30 +684,53 @@ cros_ec_init_driver(device_node* node, void** _driverCookie)
 
 	d->fNode = node;
 	d->fACPI = NULL;
-	d->fDevice = NULL;
+	d->fACPIDevice = NULL;
 	d->fIRQ = 0;
 	d->fIRQFlags = 0;
-	d->fConfigByte = 0;
-	d->fExtended0 = false;
-	d->fExtended1 = false;
+	d->fIRQInstalled = false;
+	d->fInitialConfigByte = 0;
+	d->fDecodingEnabled = false;
+	d->fExtendedMode = 0;
+	d->fIsRelease = false;
 	d->fPauseSeqIndex = 0;
+	d->fCollisionFA = false;
+	d->fCollisionFE = false;
+	d->fCollisionAA = false;
+	d->fCollisionFF = false;
+	d->fCollisionF1 = false;
+	d->fCollisionF2 = false;
+	d->fCommandMode = false;
+	d->fCommandSem = -1;
+	d->fCommandByte = 0;
+	d->fNeedReinit = false;
 	d->fKeyRing = NULL;
 	d->fKeyRingHead = 0;
 	d->fKeyRingTail = 0;
+	d->fHasReader = false;
+	d->fHasDebugReader = false;
+	d->fKeyboardID = 0xAB83;	// standard AT keyboard identity
 	d->fRepeatRate = 33;		// fastest repeat (ms)
 	d->fRepeatDelay = 250000;	// 250 ms initial delay
 	d->fScanningEnabled = false;
 
-	// Initialize synchronization primitives first (ISR may fire later).
+	// Initialize synchronization primitives.
 	mutex_init(&d->fLock, "cros_ec_kbd");
 	d->fEventCV.Init(d, "cros_ec_kbd_cv");
+	d->fCommandSem = create_sem(0, "cros_ec_kbd_cmd");
+	if (d->fCommandSem < B_OK) {
+		mutex_destroy(&d->fLock);
+		status_t semError = d->fCommandSem;
+		delete d;
+		return semError;
+	}
 
 	// Allocate ring buffer.
 	d->fKeyRing = new(std::nothrow) raw_key_info[kKeyRingSize];
 	if (d->fKeyRing == NULL) {
-		mutex_destroy(&d->fLock);
-		delete d;
-		return B_NO_MEMORY;
+			delete_sem(d->fCommandSem);
+			mutex_destroy(&d->fLock);
+			delete d;
+			return B_NO_MEMORY;
 	}
 	d->fKeyRingHead = 0;
 	d->fKeyRingTail = 0;
@@ -298,13 +745,14 @@ cros_ec_init_driver(device_node* node, void** _driverCookie)
 
 	if (acpi == NULL || acpiDevice == NULL) {
 		delete[] d->fKeyRing;
+		delete_sem(d->fCommandSem);
 		mutex_destroy(&d->fLock);
 		delete d;
 		return B_DEVICE_NOT_FOUND;
 	}
 
 	d->fACPI = acpi;
-	d->fDevice = acpiDevice;
+	d->fACPIDevice = acpiDevice;
 
 	// Walk _CRS for IRQ and I/O port resources.
 	crs_context crs;
@@ -314,6 +762,7 @@ cros_ec_init_driver(device_node* node, void** _driverCookie)
 		_crs_callback, &crs);
 	if (status != B_OK || crs.irq == 0) {
 		delete[] d->fKeyRing;
+		delete_sem(d->fCommandSem);
 		mutex_destroy(&d->fLock);
 		delete d;
 		return B_DEVICE_NOT_FOUND;
@@ -325,121 +774,105 @@ cros_ec_init_driver(device_node* node, void** _driverCookie)
 	TRACE("cros_ec_kbd: IRQ %d, flags 0x%x, data 0x%04x, cmd 0x%04x\n",
 		crs.irq, crs.irqFlags, crs.dataPort, crs.cmdPort);
 
-	// --- 8042 controller bring-up ---
+	// --- 8042 controller bring-up (§7) ---
 
 	// Step 1: drain output buffer.
-	status = kbc_drain(d);
+	status = _kbc_drain();
 	if (status != B_OK) {
 		delete[] d->fKeyRing;
+		delete_sem(d->fCommandSem);
 		mutex_destroy(&d->fLock);
 		delete d;
 		return status;
 	}
 
-	// Step 2: controller self-test (non-fatal, per spec §15.10).
+	// Step 2: controller self-test (non-fatal, §15.10).
 	for (uint32 i = 0; i < kSelfTestRetries; i++) {
 		uint8 resp;
-		if (kbc_command(d, kCtrlSelfTest, NULL, 0, &resp, 1) == B_OK
+		if (_kbc_command(kCtrlSelfTest, NULL, 0, &resp, 1) == B_OK
 			&& resp == 0x55) {
 			break;
 		}
 		snooze(50000);
 	}
 
-	// Step 3: read stable configuration byte.
-	status = kbc_command(d, kCtrlReadConfig, NULL, 0, &d->fConfigByte, 1);
+	// Step 3: read stable configuration byte (§15.11).
+	status = _kbc_read_stable_config(&d->fInitialConfigByte);
 	if (status != B_OK) {
 		delete[] d->fKeyRing;
+		delete_sem(d->fCommandSem);
 		mutex_destroy(&d->fLock);
 		delete d;
 		return status;
 	}
+
+	TRACE("cros_ec_kbd: initial config byte 0x%02x\n", d->fInitialConfigByte);
 
 	// Step 4: quiesce keyboard (disable port + interrupt).
-	uint8 config = d->fConfigByte;
-	config |= kConfigKeyboardPortDisable;
+	uint8 config = d->fInitialConfigByte;
+	config |= kConfigKbdPortDisable;
 	config &= ~kConfigKeyboardIntEnable;
 	config |= kConfigTranslationEnable;	// ensure set-1 translation
+	config |= kConfigAuxPortDisable;	// no aux device, §15.5
 
-	status = kbc_command(d, kCtrlWriteConfig, &config, 1, NULL, 0);
+	status = _kbc_command(kCtrlWriteConfig, &config, 1, NULL, 0);
 	if (status != B_OK) {
 		delete[] d->fKeyRing;
+		delete_sem(d->fCommandSem);
 		mutex_destroy(&d->fLock);
 		delete d;
 		return status;
 	}
 
-	kbc_drain(d);
+	// Step 8: drain after reconfig.
+	_kbc_drain();
 
-	// Step 5: enable keyboard port + interrupt.
-	config = d->fConfigByte;
-	config &= ~kConfigKeyboardPortDisable;
-	config |= kConfigKeyboardIntEnable;
+	// Step 9: enable keyboard port (but keep interrupt disabled).
+	// Device bring-up uses direct polling; enabling the interrupt here would
+	// cause the ISR to steal ACK bytes from our polled device commands.
+	config = d->fInitialConfigByte;
+	config &= ~kConfigKbdPortDisable;
+	config &= ~kConfigKeyboardIntEnable;	// interrupt OFF during bring-up
 	config |= kConfigTranslationEnable;
+	config |= kConfigAuxPortDisable;
 
-	status = kbc_command(d, kCtrlWriteConfig, &config, 1, NULL, 0);
+	status = _kbc_command(kCtrlWriteConfig, &config, 1, NULL, 0);
 	if (status != B_OK) {
 		delete[] d->fKeyRing;
+		delete_sem(d->fCommandSem);
 		mutex_destroy(&d->fLock);
 		delete d;
 		return status;
 	}
 
-	// Step 6: install interrupt handler (before device bring-up).
-	status = install_io_interrupt_handler(d->fIRQ, cros_ec_interrupt, d,
-		d->fIRQFlags);
+	// Step 10: configure the IO-APIC pin for this GSI.
+	// install_io_interrupt_handler() ignores trigger/polarity flags, so we
+	// must program the IO-APIC redirection entry ourselves. Without this,
+	// non-PCI ACPI devices with edge-triggered interrupts won't fire.
+	TRACE("cros_ec_kbd: configuring IRQ %d, flags 0x%x\n",
+		d->fIRQ, d->fIRQFlags);
+	arch_int_configure_io_interrupt(d->fIRQ, d->fIRQFlags);
+
+	// Install interrupt handler (ISR is safe -- fDecodingEnabled
+	// is false, so it won't decode stray bytes).
+	status = install_io_interrupt_handler(d->fIRQ, cros_ec_interrupt, d, 0);
+	TRACE("cros_ec_kbd: install_io_interrupt_handler returned %d\n", status);
 	if (status != B_OK) {
 		delete[] d->fKeyRing;
+		delete_sem(d->fCommandSem);
 		mutex_destroy(&d->fLock);
 		delete d;
 		return status;
 	}
 
-	// --- keyboard device bring-up ---
+	// Device bring-up is deferred to first open (like the PS/2 driver).
+	// This prevents stealing key events from the kernel debugger during
+	// early boot. The controller is ready, the IRQ handler is installed
+	// (but keyboard interrupt is disabled), and scanning is off.
+	d->fOpenCount = 0;
+	d->fIRQInstalled = true;
 
-	// Device reset (0xFF -> ACK -> self-test result).
-	kbc_dev_byte(d, kDevReset, kTimeoutResetAck);
-	// Consume self-test response (non-fatal).
-	bigtime_t start = system_time();
-	while (system_time() - start < kTimeoutResetBat) {
-		if (kbc_read_status(d) & kStatusOutputBufferFull) {
-			kbc_read_data(d);
-			break;
-		}
-		snooze(kPollDelayUs);
-	}
-
-	// Device identify (tolerate failure, §15.9).
-	kbc_dev_byte(d, kDevIdentify, kTimeoutDevAck);
-	// Consume two identity bytes.
-	for (int i = 0; i < 2; i++) {
-		start = system_time();
-		while (system_time() - start < kTimeoutDevResp) {
-			if (kbc_read_status(d) & kStatusOutputBufferFull) {
-				kbc_read_data(d);
-				break;
-			}
-			snooze(kPollDelayUs);
-		}
-	}
-
-	// Select scan-code set 2 at device (controller translates to set 1).
-	kbc_dev_byte(d, kDevGetSetScanCode, kTimeoutDevAck);
-	kbc_dev_byte(d, 2, kTimeoutDevAck);
-
-	// Indicators off.
-	kbc_dev_byte(d, kDevSetIndicators, kTimeoutDevAck);
-	kbc_dev_byte(d, 0x00, kTimeoutDevAck);
-
-	// Fastest auto-repeat.
-	kbc_dev_byte(d, kDevSetAutoRepeat, kTimeoutDevAck);
-	kbc_dev_byte(d, 0x00, kTimeoutDevAck);
-
-	// Enable scanning (last step -- bytes arrive immediately).
-	kbc_dev_byte(d, kDevEnableScanning, kTimeoutDevAck);
-	d->fScanningEnabled = true;
-
-	TRACE("cros_ec_kbd: initialized on IRQ %d\n", d->fIRQ);
+	TRACE("cros_ec_kbd: controller ready on IRQ %d (device bring-up deferred)\n", d->fIRQ);
 
 	*_driverCookie = d;
 	return B_OK;
@@ -449,14 +882,17 @@ cros_ec_init_driver(device_node* node, void** _driverCookie)
 static void
 cros_ec_uninit_driver(void* _cookie)
 {
-	driver_cookie* d = (driver_cookie*)_cookie;
+	driver_cookie* d = static_cast<driver_cookie*>(_cookie);
 
-	if (d->fScanningEnabled) {
-		kbc_dev_byte(d, kDevDisableScanning, kTimeoutDevAck);
-		d->fScanningEnabled = false;
-	}
+	// If the device was still open (e.g. driver unload), tear it down.
+	if (d->fOpenCount > 0)
+		_tear_down_device(d);
 
-	remove_io_interrupt_handler(d->fIRQ, cros_ec_interrupt, d);
+	// Remove IRQ handler.
+	if (d->fIRQInstalled)
+		remove_io_interrupt_handler(d->fIRQ, cros_ec_interrupt, d);
+
+	delete_sem(d->fCommandSem);
 	mutex_destroy(&d->fLock);
 	delete[] d->fKeyRing;
 	delete d;
@@ -466,16 +902,16 @@ cros_ec_uninit_driver(void* _cookie)
 static status_t
 cros_ec_register_child_devices(void* _cookie)
 {
-	driver_cookie* d = (driver_cookie*)_cookie;
+	driver_cookie* d = static_cast<driver_cookie*>(_cookie);
 
-	return sDeviceManager->publish_device(d->fNode,
-		"input/keyboard/cros_ec/0", CROS_EC_KBD_DEVICE_NAME);
+	return sDeviceManager->publish_device(d->fNode, kDevicePath,
+		kDeviceModuleName);
 }
 
 
 driver_module_info cros_ec_keyboard_driver_module = {
 	{
-		CROS_EC_KBD_DRIVER_NAME,
+		kDriverModuleName,
 		0,
 		NULL
 	},
@@ -492,18 +928,19 @@ driver_module_info cros_ec_keyboard_driver_module = {
 };
 
 
-//	#pragma mark -- device module
+
 
 
 struct open_cookie {
 	driver_cookie*	fDriver;
+bool				is_reader;
+bool				is_debugger;
 };
 
 
 static status_t
 cros_ec_device_init_device(void* _driverCookie, void** _deviceCookie)
 {
-	// Device-level init; cookie is a no-op placeholder.
 	*_deviceCookie = NULL;
 	return B_OK;
 }
@@ -520,7 +957,7 @@ static status_t
 cros_ec_device_open(void* _driverCookie, const char* path, int openMode,
 	void** _cookie)
 {
-	driver_cookie* d = (driver_cookie*)_driverCookie;
+	driver_cookie* d = static_cast<driver_cookie*>(_driverCookie);
 	(void)path;
 	(void)openMode;
 
@@ -529,6 +966,19 @@ cros_ec_device_open(void* _driverCookie, const char* path, int openMode,
 		return B_NO_MEMORY;
 
 	c->fDriver = d;
+	c->is_reader = false;
+	c->is_debugger = false;
+
+	// Lazy init: bring up the device on first open (like the PS/2 driver).
+	// This prevents stealing key events from the kernel debugger during boot.
+	if (atomic_add(&d->fOpenCount, 1) == 1) {
+		status_t status = _bring_up_device(d);
+		if (status != B_OK) {
+			delete c;
+			return status;
+		}
+	}
+
 	*_cookie = c;
 	return B_OK;
 }
@@ -537,7 +987,21 @@ cros_ec_device_open(void* _driverCookie, const char* path, int openMode,
 static status_t
 cros_ec_device_close(void* _cookie)
 {
-	(void)_cookie;
+	open_cookie* c = static_cast<open_cookie*>(_cookie);
+	if (c == NULL)
+		return B_BAD_VALUE;
+
+	driver_cookie* d = c->fDriver;
+	if (d != NULL && c->is_reader)
+		d->fHasReader = false;
+	if (d != NULL && c->is_debugger)
+		d->fHasDebugReader = false;
+
+	// Tear down on last close (like the PS/2 driver).
+	// This returns keyboard control to the kernel debugger.
+	if (d != NULL && atomic_add(&d->fOpenCount, -1) == 1)
+		_tear_down_device(d);
+
 	return B_OK;
 }
 
@@ -545,7 +1009,7 @@ cros_ec_device_close(void* _cookie)
 static status_t
 cros_ec_device_free(void* _cookie)
 {
-	open_cookie* c = (open_cookie*)_cookie;
+	open_cookie* c = static_cast<open_cookie*>(_cookie);
 	delete c;
 	return B_OK;
 }
@@ -554,43 +1018,59 @@ cros_ec_device_free(void* _cookie)
 static status_t
 cros_ec_device_read(void* _cookie, off_t pos, void* buffer, size_t* length)
 {
-	open_cookie* c = (open_cookie*)_cookie;
-	if (c == NULL)
-		return B_BAD_VALUE;
-
-	driver_cookie* d = c->fDriver;
-	if (d == NULL)
-		return B_BAD_VALUE;
-
+	//! Haiku keyboard drivers deliver events via KB_READ ioctl, not read().
+	(void)_cookie;
 	(void)pos;
+	(void)buffer;
+	*length = 0;
+	return B_NOT_ALLOWED;
+}
 
-	if (buffer == NULL || *length < sizeof(raw_key_info))
-		return B_BAD_VALUE;
 
-	size_t maxEvents = *length / sizeof(raw_key_info);
-	if (maxEvents == 0)
-		return B_BAD_VALUE;
+static status_t
+cros_ec_device_write(void* _cookie, off_t pos, const void* buffer,
+	size_t* length)
+{
+	(void)_cookie;
+	(void)pos;
+	(void)buffer;
+	*length = 0;
+	return B_NOT_ALLOWED;
+}
 
-	raw_key_info* out = (raw_key_info*)buffer;
-	int32 count = 0;
 
+static status_t
+_read_keyboard_packet(driver_cookie* d, raw_key_info* out, bool isDebugger)
+{
 	mutex_lock(&d->fLock);
 
-	while (count < (int32)maxEvents) {
-		while (d->fKeyRingHead == d->fKeyRingTail) {
-			d->fEventCV.Wait(&d->fLock, 0, 0);	// flags=0, timeout=0 (forever)
+	for (;;) {
+		// Handle spontaneous reset recovery.
+		if (d->fNeedReinit && d->fDecodingEnabled == false) {
+			mutex_unlock(&d->fLock);
+			_reinit_device(d);
+			mutex_lock(&d->fLock);
 		}
 
-		while (count < (int32)maxEvents
-			&& d->fKeyRingHead != d->fKeyRingTail) {
-			out[count++] = d->fKeyRing[d->fKeyRingHead];
-			d->fKeyRingHead = (d->fKeyRingHead + 1) % kKeyRingSize;
+		// Wait for a key event in the ring buffer.
+		while (d->fKeyRingHead == d->fKeyRingTail) {
+			// Debugger yields: if a normal reader is active, give it the keys.
+			if (isDebugger && d->fHasReader) {
+				mutex_unlock(&d->fLock);
+				snooze(10000);	// 10 ms yield
+				mutex_lock(&d->fLock);
+				continue;
+			}
+			d->fEventCV.Wait(&d->fLock, 0, 0);
 		}
+
+		// Ring has data -- read one event.
+		*out = d->fKeyRing[d->fKeyRingHead];
+		d->fKeyRingHead = (d->fKeyRingHead + 1) % kKeyRingSize;
+		break;
 	}
 
 	mutex_unlock(&d->fLock);
-
-	*length = count * sizeof(raw_key_info);
 	return B_OK;
 }
 
@@ -598,7 +1078,7 @@ cros_ec_device_read(void* _cookie, off_t pos, void* buffer, size_t* length)
 static status_t
 cros_ec_device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 {
-	open_cookie* c = (open_cookie*)_cookie;
+	open_cookie* c = static_cast<open_cookie*>(_cookie);
 	if (c == NULL)
 		return B_BAD_VALUE;
 
@@ -608,20 +1088,21 @@ cros_ec_device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 
 	switch (op) {
 		case KB_READ: {
-			if (buffer == NULL || length < sizeof(raw_key_info))
-				return B_BAD_VALUE;
+			// Reader exclusivity: first caller becomes the primary reader.
+			if (!d->fHasReader && !c->is_debugger) {
+				c->is_reader = true;
+				d->fHasReader = true;
+			} else if (!c->is_debugger && !c->is_reader) {
+				return B_BUSY;
+			}
 
-			raw_key_info keyInfo;
-			mutex_lock(&d->fLock);
+			raw_key_info packet;
+			status_t status = _read_keyboard_packet(d, &packet,
+				c->is_debugger);
+			if (status != B_OK)
+				return status;
 
-			while (d->fKeyRingHead == d->fKeyRingTail)
-				d->fEventCV.Wait(&d->fLock, 0, 0);	// flags=0, timeout=0
-
-			keyInfo = d->fKeyRing[d->fKeyRingHead];
-			d->fKeyRingHead = (d->fKeyRingHead + 1) % kKeyRingSize;
-			mutex_unlock(&d->fLock);
-
-			return user_memcpy(buffer, &keyInfo, sizeof(raw_key_info));
+			return user_memcpy(buffer, &packet, sizeof(packet));
 		}
 
 		case KB_SET_LEDS: {
@@ -633,7 +1114,6 @@ cros_ec_device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 			if (status != B_OK)
 				return status;
 
-			// Send indicator state to the device.
 			uint8 param = 0;
 			if (leds.scroll_lock)
 				param |= 0x01;
@@ -642,8 +1122,20 @@ cros_ec_device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 			if (leds.caps_lock)
 				param |= 0x04;
 
-			kbc_dev_byte(d, kDevSetIndicators, kTimeoutDevAck);
-			kbc_dev_byte(d, param, kTimeoutDevAck);
+			_kbc_dev_byte(d, kDevSetIndicators, kTimeoutDevAck);
+			_kbc_dev_byte(d, param, kTimeoutDevAck);
+			return B_OK;
+		}
+
+		case KB_SET_KEY_REPEATING: {
+			// 0xFA -- Set All Keys Typematic/Make/Break.
+			_kbc_dev_byte(d, 0xFA, kTimeoutDevAck);
+			return B_OK;
+		}
+
+		case KB_SET_KEY_NONREPEATING: {
+			// 0xF8 -- Set All Keys Make/Break only.
+			_kbc_dev_byte(d, 0xF8, kTimeoutDevAck);
 			return B_OK;
 		}
 
@@ -658,7 +1150,6 @@ cros_ec_device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 
 			d->fRepeatRate = rate;
 
-			// Map rate (ms per repeat) to hardware index 0..31.
 			static const uint16 kRateTable[] = {
 				33, 37, 42, 46, 50, 54, 58, 63, 67, 75,
 				83, 92, 100, 109, 116, 125, 133, 149, 167,
@@ -669,25 +1160,29 @@ cros_ec_device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 			uint8 rateIndex = 31;
 			for (int32 i = 0; i < 32; i++) {
 				if (rate <= kRateTable[i]) {
-					rateIndex = (uint8)i;
+					rateIndex = static_cast<uint8>(i);
 					break;
 				}
 			}
 
-			uint8 delayIndex;
+			uint8 delayIndex = 0;
 			if (d->fRepeatDelay >= 1000000)
 				delayIndex = 3;
 			else if (d->fRepeatDelay >= 750000)
 				delayIndex = 2;
 			else if (d->fRepeatDelay >= 500000)
 				delayIndex = 1;
-			else
-				delayIndex = 0;
 
 			uint8 param = rateIndex | (delayIndex << 5);
-			kbc_dev_byte(d, kDevSetAutoRepeat, kTimeoutDevAck);
-			kbc_dev_byte(d, param, kTimeoutDevAck);
+			_kbc_dev_byte(d, kDevSetAutoRepeat, kTimeoutDevAck);
+			_kbc_dev_byte(d, param, kTimeoutDevAck);
 			return B_OK;
+		}
+
+		case KB_GET_KEY_REPEAT_RATE: {
+			if (length < sizeof(uint32))
+				return B_BAD_VALUE;
+			return user_memcpy(buffer, &d->fRepeatRate, sizeof(uint32));
 		}
 
 		case KB_SET_KEY_REPEAT_DELAY: {
@@ -700,53 +1195,72 @@ cros_ec_device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 				return status;
 
 			d->fRepeatDelay = delay;
-			// Re-apply the combined rate+delay to hardware.
-			uint8 delayIndex;
-			if (delay >= 1000000)
-				delayIndex = 3;
-			else if (delay >= 750000)
-				delayIndex = 2;
-			else if (delay >= 500000)
-				delayIndex = 1;
-			else
-				delayIndex = 0;
 
-			// Encode rate index from stored rate.
+			// Re-apply the combined rate+delay to hardware.
 			static const uint16 kRateTable[] = {
 				33, 37, 42, 46, 50, 54, 58, 63, 67, 75,
 				83, 92, 100, 109, 116, 125, 133, 149, 167,
 				182, 200, 217, 232, 250, 270, 303, 333,
 				370, 400, 435, 470, 500
 			};
+
 			uint8 rateIndex = 31;
 			for (int32 i = 0; i < 32; i++) {
 				if (d->fRepeatRate <= kRateTable[i]) {
-					rateIndex = (uint8)i;
+					rateIndex = static_cast<uint8>(i);
 					break;
 				}
 			}
 
+			uint8 delayIndex = 0;
+			if (delay >= 1000000)
+				delayIndex = 3;
+			else if (delay >= 750000)
+				delayIndex = 2;
+			else if (delay >= 500000)
+				delayIndex = 1;
+
 			uint8 param = rateIndex | (delayIndex << 5);
-			kbc_dev_byte(d, kDevSetAutoRepeat, kTimeoutDevAck);
-			kbc_dev_byte(d, param, kTimeoutDevAck);
+			_kbc_dev_byte(d, kDevSetAutoRepeat, kTimeoutDevAck);
+			_kbc_dev_byte(d, param, kTimeoutDevAck);
 			return B_OK;
 		}
 
-		case KB_SET_KEY_REPEATING:
-			return B_OK;	// hardware repeat always on
+		case KB_GET_KEY_REPEAT_DELAY: {
+			if (length < sizeof(bigtime_t))
+				return B_BAD_VALUE;
+			return user_memcpy(buffer, &d->fRepeatDelay, sizeof(bigtime_t));
+		}
 
-		case KB_SET_KEY_NONREPEATING:
-			return B_OK;	// no-op, we use hardware repeat
+		case KB_GET_KEYBOARD_ID: {
+			if (length < sizeof(uint16))
+				return B_BAD_VALUE;
+			return user_memcpy(buffer, &d->fKeyboardID, sizeof(uint16));
+		}
+
+		case KB_SET_CONTROL_ALT_DEL_TIMEOUT:
+		case KB_CANCEL_CONTROL_ALT_DEL:
+		case KB_DELAY_CONTROL_ALT_DEL:
+			return B_OK;
+
+		case KB_SET_DEBUG_READER: {
+			if (d->fHasDebugReader)
+				return B_BUSY;
+
+			c->is_debugger = true;
+			d->fHasDebugReader = true;
+			return B_OK;
+		}
 
 		default:
-			return B_UNSUPPORTED;
+			return B_DEV_INVALID_IOCTL;
 	}
 }
 
 
 device_module_info cros_ec_keyboard_device_module = {
 	{
-		CROS_EC_KBD_DEVICE_NAME,
+		kDeviceModuleName,
 		0,
 		NULL
 	},
@@ -759,7 +1273,7 @@ device_module_info cros_ec_keyboard_device_module = {
 	cros_ec_device_close,
 	cros_ec_device_free,
 	cros_ec_device_read,
-	NULL,	// write
+	cros_ec_device_write,
 	NULL,	// io
 	cros_ec_device_control,
 	NULL,	// select
@@ -767,7 +1281,7 @@ device_module_info cros_ec_keyboard_device_module = {
 };
 
 
-//	#pragma mark -- module exports
+
 
 
 module_dependency module_dependencies[] = {
