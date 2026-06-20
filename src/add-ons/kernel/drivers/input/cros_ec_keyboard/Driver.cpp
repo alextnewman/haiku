@@ -248,61 +248,139 @@ _kbc_dev_response_direct(uint8* outByte, bigtime_t timeout)
 
 
 
+//! Enqueue a single key event into the ring buffer.
+//! Returns true if the event was enqueued, false if the ring is full.
+static bool
+_enqueue_key(driver_cookie* d, uint32 keycode, bool isKeydown)
+{
+	raw_key_info keyInfo;
+	keyInfo.timestamp = system_time();
+	keyInfo.keycode = keycode;
+	keyInfo.is_keydown = isKeydown;
+
+	int32 next = (d->fKeyRingTail + 1) % kKeyRingSize;
+	if (next != d->fKeyRingHead) {
+		d->fKeyRing[d->fKeyRingTail] = keyInfo;
+		d->fKeyRingTail = next;
+		d->fEventCV.NotifyOne();
+		return true;
+	}
+	return false;
+}
+
+
 static void
 _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 {
-	// §11.4: E0 prefix -- one-byte extended code.
+	// ── Phase 1: Extended prefixes (§11.3) ──────────────────────────
+	// E0 starts a one-byte extended code (right modifiers, arrows, etc.).
 	if (byte == kPrefixE0) {
 		d->fExtendedMode = 1;
+		d->fIsRelease = false;
 		return;
 	}
 
-	// §11.4: E1 prefix -- Pause/Break long sequence.
+	// E1 starts the Pause/Break long sequence.
 	if (byte == kPrefixE1) {
 		d->fExtendedMode = 2;
 		d->fPauseSeqIndex = 0;
+		d->fIsRelease = false;
 		return;
 	}
 
-	// §15.12: Tolerate stray ACK/Resend in the stream.
-	if (byte == kRespAck || byte == kRespResend)
-		return;
-
-	// Pause/Break long sequence: E1 1D 45.
+	// ── Phase 2: E1 Pause/Break sequence collection ─────────────────
 	if (d->fExtendedMode == 2) {
 		static const uint8 kPauseSeq[] = { 0x1D, 0x45 };
+
 		if (byte == kPauseSeq[d->fPauseSeqIndex]) {
 			d->fPauseSeqIndex++;
 			if (d->fPauseSeqIndex >= 2) {
-				d->fExtendedMode = 0;
-				d->fPauseSeqIndex = 0;
-
-				raw_key_info keyInfo;
-				keyInfo.timestamp = system_time();
-				keyInfo.keycode = kPauseMake;
-				keyInfo.is_keydown = true;
-
-				int32 next = (d->fKeyRingTail + 1) % kKeyRingSize;
-				if (next != d->fKeyRingHead) {
-					d->fKeyRing[d->fKeyRingTail] = keyInfo;
-					d->fKeyRingTail = next;
-					d->fEventCV.NotifyOne();
-				}
+				// Full sequence E1 1D 45 received → Pause key press.
+				_enqueue_key(d, kPauseKeycode, true);
 			}
 		} else {
-			d->fExtendedMode = 0;
-			d->fPauseSeqIndex = 0;
+			// Unexpected byte in Pause sequence; abort.
+			TRACE("cros_ec_kbd: bad pause seq byte 0x%02x at idx %d\n",
+				byte, d->fPauseSeqIndex);
 		}
+		d->fExtendedMode = 0;
+		d->fPauseSeqIndex = 0;
+		d->fIsRelease = false;
 		return;
 	}
 
-	// §11.2: make/break encoding for set 1.
-	bool isRelease = (byte & 0x80) != 0;
-	uint8 code = byte & 0x7F;
+	// ── Phase 3: Collision tracking for non-extended bytes (§11.5) ──
+	// Only update collision bits when NOT inside an E0-prefixed sequence.
+	// Extended bytes are never reinterpreted as protocol responses.
+	if (d->fExtendedMode == 0) {
+		uint8 code = byte & 0x7F;
+		bool isBreak = (byte & 0x80) != 0;
 
-	// §11.7: Spontaneous reset detection -- 0xAA outside a command
-	// transaction means the device reset itself.
-	if (code == 0xAA && !isRelease) {
+		switch (code) {
+			case kCollisionFA:
+				if (isBreak) {
+					if (!d->fCollisionFA)
+						return;	// ACK byte, no prior make → ignore
+					d->fCollisionFA = false;
+				} else {
+					d->fCollisionFA = true;
+				}
+				break;
+			case kCollisionFE:
+				if (isBreak) {
+					if (!d->fCollisionFE)
+						return;	// Resend byte, no prior make → ignore
+					d->fCollisionFE = false;
+				} else {
+					d->fCollisionFE = true;
+				}
+				break;
+			case kCollisionAA:
+				if (isBreak) {
+					if (!d->fCollisionAA)
+						return;	// BAT byte, no prior make → ignore
+					d->fCollisionAA = false;
+				} else {
+					d->fCollisionAA = true;
+				}
+				break;
+			case kCollisionFF:
+				if (isBreak) {
+					if (!d->fCollisionFF)
+						return;	// Overrun byte, no prior make → ignore
+					d->fCollisionFF = false;
+				} else {
+					d->fCollisionFF = true;
+				}
+				break;
+			case kCollisionF1:
+				if (isBreak) {
+					if (!d->fCollisionF1)
+						return;	// 0xF1 language key, no prior make → ignore
+					d->fCollisionF1 = false;
+				} else {
+					d->fCollisionF1 = true;
+				}
+				break;
+			case kCollisionF2:
+				if (isBreak) {
+					if (!d->fCollisionF2)
+						return;	// 0xF2 language key, no prior make → ignore
+					d->fCollisionF2 = false;
+				} else {
+					d->fCollisionF2 = true;
+				}
+				break;
+			default:
+				break;
+		}
+	}
+
+	// ── Phase 4: Protocol sentinel bytes (§9.1, §11.4) ──────────────
+
+	// §11.7: Spontaneous reset detection.
+	// 0xAA (BAT) as a make code means the device reset itself.
+	if (byte == kRespSelfTestPassed) {
 		d->fDecodingEnabled = false;
 		d->fNeedReinit = true;
 		d->fExtendedMode = 0;
@@ -311,76 +389,65 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 		return;
 	}
 
-	// §11.5: Response-collision disambiguation.
-	// Track per-code make/break to distinguish key releases from protocol bytes.
-	if (!isRelease) {
-		// Make seen -- set the tracking bit.
-		switch (code) {
-			case kCollisionFA:	d->fCollisionFA = true;	break;
-			case kCollisionFE:	d->fCollisionFE = true;	break;
-			case kCollisionAA:	d->fCollisionAA = true;	break;
-			case kCollisionFF:	d->fCollisionFF = true;	break;
-			case kCollisionF1:	d->fCollisionF1 = true;	break;
-			case kCollisionF2:	d->fCollisionF2 = true;	break;
-		}
-	} else {
-		// Break seen -- clear the tracking bit, but only treat as a release
-		// if we previously saw a make (or if it's an extended key, which is
-		// never reinterpreted as protocol).
-		bool wasMade = false;
-		switch (code) {
-			case kCollisionFA:	wasMade = d->fCollisionFA;	d->fCollisionFA = false;	break;
-			case kCollisionFE:	wasMade = d->fCollisionFE;	d->fCollisionFE = false;	break;
-			case kCollisionAA:	wasMade = d->fCollisionAA;	d->fCollisionAA = false;	break;
-			case kCollisionFF:	wasMade = d->fCollisionFF;	d->fCollisionFF = false;	break;
-			case kCollisionF1:	wasMade = d->fCollisionF1;	d->fCollisionF1 = false;	break;
-			case kCollisionF2:	wasMade = d->fCollisionF2;	d->fCollisionF2 = false;	break;
-		}
-		// Extended-prefixed bytes are never reinterpreted as protocol.
-		if (!wasMade && d->fExtendedMode == 0)
-			return;
-	}
+	// §15.12: Tolerate stray ACK/Resend outside a command transaction.
+	if (byte == kRespAck || byte == kRespResend)
+		return;
 
 	// §11.4: 0xF0 break prefix (set 2/3 artifact -- tolerate in translated).
-	if (code == 0xF0) {
+	// Preserves fExtendedMode so that E0 F0 XX correctly decodes as an
+	// extended key release (e.g., Right Ctrl = E0 F0 1D).
+	if (byte == 0xF0) {
 		d->fIsRelease = true;
-		d->fExtendedMode = 0;
 		return;
 	}
 
 	// §11.4: 0xFF = overrun / "too many keys".
-	if (code == 0xFF) {
-		d->fExtendedMode = 0;
-		return;
-	}
-
-	// Extended key: E0 prefix consumed, set high bit for ATKeycodeMap.
-	if (d->fExtendedMode == 1) {
-		code |= 0x80;
-		d->fExtendedMode = 0;
-	}
-
-	// Ignore bytes that can't be indexed into the keymap.
-	if (code == 0 || code > B_COUNT_OF(kATKeycodeMap)) {
+	if (byte == 0xFF) {
 		d->fExtendedMode = 0;
 		d->fIsRelease = false;
 		return;
 	}
 
-	// Enqueue key event.
-	raw_key_info keyInfo;
-	keyInfo.timestamp = system_time();
-	keyInfo.keycode = kATKeycodeMap[code - 1];
-	keyInfo.is_keydown = !isRelease && !d->fIsRelease;
+	// ── Phase 5: Extract make/break and compose lookup index ─────────
+	// §11.2: In set 1, press = code (0x01..0x7F), release = code | 0x80.
+	bool isRelease = (byte & 0x80) != 0;
+	uint8 code = byte & 0x7F;
 
-	int32 next = (d->fKeyRingTail + 1) % kKeyRingSize;
-	if (next != d->fKeyRingHead) {
-		d->fKeyRing[d->fKeyRingTail] = keyInfo;
-		d->fKeyRingTail = next;
-		d->fEventCV.NotifyOne();
+	// E0-prefixed key: fold the extended flag into the high bit so that
+	// plain and E0-prefixed forms of the same code occupy distinct slots
+	// in kATKeycodeMap (e.g., Left Ctrl = 0x1D, Right Ctrl = 0x9D).
+	if (d->fExtendedMode == 1) {
+		code |= 0x80;
+		d->fExtendedMode = 0;
 	}
 
-	d->fExtendedMode = 0;
+	// Ignore codes outside the keymap range.
+	if (code == 0 || code > B_COUNT_OF(kATKeycodeMap)) {
+		TRACE("cros_ec_kbd: out-of-range scan code 0x%02x\n", code);
+		d->fIsRelease = false;
+		return;
+	}
+
+	// ── Phase 6: Look up keycode and enqueue event ───────────────────
+	uint32 keycode = kATKeycodeMap[code - 1];
+
+	// Combined release: either the set-1 break bit or a prior 0xF0 prefix.
+	bool isKeydown = !(isRelease || d->fIsRelease);
+
+	// Emergency key tracking (Alt+SysRq, matches PS/2 driver).
+	if (code == kLeftAltScan || code == (kRightAltScan & 0x7F)) {
+		if (isKeydown) {
+			d->fEmergencyKeyStatus |= code == kLeftAltScan
+				? kEmergencyLeftAlt : kEmergencyRightAlt;
+		} else {
+			d->fEmergencyKeyStatus &= ~(code == kLeftAltScan
+				? kEmergencyLeftAlt : kEmergencyRightAlt);
+		}
+	}
+
+	_enqueue_key(d, keycode, isKeydown);
+
+	// ── Phase 7: Reset per-byte state ────────────────────────────────
 	d->fIsRelease = false;
 }
 
@@ -515,6 +582,7 @@ _tear_down_device(driver_cookie* d)
 	d->fExtendedMode = 0;
 	d->fIsRelease = false;
 	d->fPauseSeqIndex = 0;
+	d->fEmergencyKeyStatus = 0;
 
 	_kbc_drain();
 
@@ -540,6 +608,7 @@ _reinit_device(driver_cookie* d)
 	d->fCollisionFF = false;
 	d->fCollisionF1 = false;
 	d->fCollisionF2 = false;
+	d->fEmergencyKeyStatus = 0;
 
 	// Disable keyboard interrupt.
 	uint8 config = d->fInitialConfigByte;
@@ -709,6 +778,7 @@ cros_ec_init_driver(device_node* node, void** _driverCookie)
 	d->fCommandSem = -1;
 	d->fCommandByte = 0;
 	d->fNeedReinit = false;
+	d->fEmergencyKeyStatus = 0;
 	d->fKeyRing = NULL;
 	d->fKeyRingHead = 0;
 	d->fKeyRingTail = 0;

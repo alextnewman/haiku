@@ -116,7 +116,19 @@ enum KbcDeviceResponses {
 // Scan-code prefixes
 #define kPrefixE0 0xE0
 #define kPrefixE1 0xE1
-#define kPauseMake 0x15
+
+// Pause/Break key keycode (matches kATKeycodeMap[0xC6 - 1] used by the PS/2 driver).
+#define kPauseKeycode 0x10
+
+// Emergency keys (Alt+SysRq tracking, matches ps2_keyboard.cpp).
+#define kLeftAltScan	0x38
+#define kRightAltScan	0xB8
+
+// Emergency key status bitmasks
+enum EmergencyKeyBits {
+	kEmergencyLeftAlt	= 0x01,
+	kEmergencyRightAlt	= 0x02,
+};
 
 
 // Poll spin interval for status waits (µs)
@@ -210,6 +222,10 @@ uint8						fCommandByte;
 
 //! Spontaneous reset detected during ISR -- triggers re-init in reader thread.
 bool						fNeedReinit;
+
+//! Emergency key status bitmask (§kEmergencyKeyBits). Tracks L-Alt, R-Alt,
+//! SysRq press state for Alt+SysRq emergency-key detection (matches PS/2 driver).
+int							fEmergencyKeyStatus;
 
 // Key event ring buffer (protected by fLock).
 raw_key_info*				fKeyRing;
