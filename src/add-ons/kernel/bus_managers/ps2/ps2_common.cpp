@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2009 Haiku, Inc.
+ * Copyright 2004-2009, 2026 Haiku, Inc.
  * Distributed under the terms of the MIT License.
  *
  * Authors (in chronological order):
@@ -11,11 +11,18 @@
 /*! PS/2 bus manager */
 
 
+#include <ACPI.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ps2_common.h"
 #include "ps2_service.h"
 #include "ps2_dev.h"
+
+
+// PS/2 keyboard compatible IDs (EISA PNP IDs)
+#define PNP0303 "PNP0303"		// IBM Enhanced (101/102-key, PS/2 mouse support)
+#define PNP030B "PNP030B"		// Enhanced PS/2 Keyboard
 
 
 //#define TRACE_PS2_COMMON
@@ -34,6 +41,7 @@ bool gSetupComplete = false;
 mutex gControllerLock;
 
 static int32 sIgnoreInterrupts = 0;
+static bool sKeyboardIrqInstalled = false;
 
 
 uint8
@@ -390,6 +398,83 @@ ps2_interrupt(void* cookie)
 }
 
 
+//	#pragma mark - ACPI PS/2 keyboard detection
+
+
+static bool
+ps2_acpi_ps2_keyboard_present()
+{
+	// Check if an ACPI-managed PS/2 keyboard device exists. If so, the legacy
+	// PS/2 bus manager should not probe the keyboard port -- an ACPI-bus driver
+	// (e.g. cros_ec_keyboard for ChromeOS EC) will handle it instead.
+	//
+	// Detection rule: an ACPI device with a PS/2 keyboard compatible ID
+	// (PNP0303/PNP030B) but a non-legacy HID indicates an ACPI driver owns the
+	// hardware. Known HIDs: GOOG000A (ChromeOS EC).
+
+	acpi_module_info* acpi;
+	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK)
+		return false;
+
+	bool found = false;
+	void* counter = NULL;
+	char path[256];
+
+	while (acpi->get_next_entry(ACPI_TYPE_DEVICE, "\\", path, sizeof(path),
+			&counter) == B_OK) {
+		char* hid = NULL;
+		char* cidList[11] = { NULL };
+		char* uid = NULL;
+		char* cls = NULL;
+
+		if (acpi->get_device_info(path, &hid, cidList, 10, &uid, &cls)
+				!= B_OK) {
+			free(hid);
+			free(uid);
+			free(cls);
+			for (int i = 0; cidList[i] != NULL; i++)
+				free(cidList[i]);
+			continue;
+		}
+
+		// Check if this device has a PS/2 keyboard CID
+		bool hasPs2KbdCid = false;
+		for (int i = 0; cidList[i] != NULL; i++) {
+			if (strcmp(cidList[i], PNP0303) == 0
+				|| strcmp(cidList[i], PNP030B) == 0) {
+				hasPs2KbdCid = true;
+				break;
+			}
+		}
+
+		if (hasPs2KbdCid && hid != NULL) {
+			// If the HID is NOT a legacy PS/2 ID, an ACPI driver will own it
+			if (strcmp(hid, PNP0303) != 0 && strcmp(hid, PNP030B) != 0) {
+				INFO("ps2: ACPI PS/2 keyboard device present "
+					"(HID %s, path %s) -- skipping legacy probe\n",
+					hid, path);
+				found = true;
+				free(hid);
+				free(uid);
+				free(cls);
+				for (int i = 0; cidList[i] != NULL; i++)
+					free(cidList[i]);
+				break;
+			}
+		}
+
+		free(hid);
+		free(uid);
+		free(cls);
+		for (int i = 0; cidList[i] != NULL; i++)
+			free(cidList[i]);
+	}
+
+	put_module(B_ACPI_MODULE_NAME);
+	return found;
+}
+
+
 //	#pragma mark - driver interface
 
 
@@ -399,6 +484,8 @@ ps2_init(void)
 	status_t status;
 
 	TRACE("ps2: init\n");
+
+	bool hasAcpiPs2Keyboard = ps2_acpi_ps2_keyboard_present();
 
 	status = get_module(B_ISA_MODULE_NAME, (module_info **)&gIsa);
 	if (status < B_OK)
@@ -416,10 +503,14 @@ ps2_init(void)
 	if (status < B_OK)
 		goto err2;
 
-	status = install_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt,
-		NULL, 0);
-	if (status)
-		goto err3;
+	if (!hasAcpiPs2Keyboard) {
+		status = install_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt,
+			NULL, 0);
+		if (status == B_OK)
+			sKeyboardIrqInstalled = true;
+		else
+			goto err3;
+	}
 
 	status = install_io_interrupt_handler(INT_PS2_MOUSE, &ps2_interrupt, NULL,
 		0);
@@ -434,7 +525,9 @@ ps2_init(void)
 	// Setup the command byte with disabled keyboard and AUX interrupts
 	// to prevent interrupts storm on some KBCs during active multiplexing
 	// activation procedure. Fixes #7635.
-	status = ps2_setup_command_byte(false);
+	// When an ACPI PS/2 keyboard driver is present, keep the keyboard
+	// interrupt disabled so it doesn't conflict with the ACPI driver.
+	status = ps2_setup_command_byte(!hasAcpiPs2Keyboard);
 	if (status) {
 		INFO("ps2: initial setup of command byte failed\n");
 		goto err5;
@@ -447,7 +540,7 @@ ps2_init(void)
 		goto err5;
 	}
 
-	status = ps2_setup_command_byte(true);
+	status = ps2_setup_command_byte(!hasAcpiPs2Keyboard);
 	if (status) {
 		INFO("ps2: setting up command byte with enabled interrupts failed\n");
 		goto err5;
@@ -468,10 +561,12 @@ ps2_init(void)
 		for (int idx = 1; idx <= 3; idx++) {
 			ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_MOUSE + idx]);
 		}
-		ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_KEYB]);
+		if (!hasAcpiPs2Keyboard)
+			ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_KEYB]);
 	} else {
 		ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_MOUSE]);
-		ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_KEYB]);
+		if (!hasAcpiPs2Keyboard)
+			ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_KEYB]);
 	}
 
 	gSetupComplete = true;
@@ -482,7 +577,8 @@ ps2_init(void)
 err5:
 	remove_io_interrupt_handler(INT_PS2_MOUSE, &ps2_interrupt, NULL);
 err4:
-	remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
+	if (sKeyboardIrqInstalled)
+		remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
 err3:
 	ps2_service_exit();
 err2:
@@ -499,8 +595,9 @@ void
 ps2_uninit(void)
 {
 	TRACE("ps2: uninit\n");
-	remove_io_interrupt_handler(INT_PS2_MOUSE,    &ps2_interrupt, NULL);
-	remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
+	remove_io_interrupt_handler(INT_PS2_MOUSE, &ps2_interrupt, NULL);
+	if (sKeyboardIrqInstalled)
+		remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
 	ps2_service_exit();
 	ps2_dev_exit();
 	mutex_destroy(&gControllerLock);

@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src add-ons kernel drivers input cros_ec_keyboard ;
+
+SubDirSysHdrs $(HAIKU_TOP) headers os drivers ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers ps2 ;
+UsePrivateHeaders [ FDirName kernel arch x86 ] input ;
+UsePrivateKernelHeaders ;
+
+KernelAddon cros_ec_keyboard :
+	Driver.cpp
+;
