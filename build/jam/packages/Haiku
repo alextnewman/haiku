@@ -145,6 +145,7 @@ AddNewDriversToPackage network :
 	virtio_net
 	;
 AddNewDriversToPackage input :
+	cros_ec_keyboard
 	hyperv_hid@x86,x86_64
 	i2c_elan
 	virtio_input
@@ -320,6 +321,7 @@ AddBootModuleSymlinksToPackage
 	ata
 	ata_adapter
 	bfs
+	cros_ec_keyboard
 	dpc
 	efi_gpt
 	generic_ide_pci
