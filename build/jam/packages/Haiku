@@ -147,6 +147,7 @@ AddNewDriversToPackage network :
 AddNewDriversToPackage input :
 	cros_ec_keyboard
 	hyperv_hid@x86,x86_64
+	i2c_atmel_mxt
 	i2c_elan
 	virtio_input
 	;
