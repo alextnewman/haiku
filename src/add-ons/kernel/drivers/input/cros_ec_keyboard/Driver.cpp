@@ -871,21 +871,14 @@ cros_ec_init_driver(device_node* node, void** _driverCookie)
 		return status;
 	}
 
-	// Device bring-up (§10): reset, identify, scan set, enable scanning.
-	// The keyboard interrupt is disabled during this phase; all device
-	// commands use direct polling. After this returns, scanning is on
-	// and the keyboard interrupt is armed — bytes arrive via ISR.
-	status = _bring_up_device(d);
-	if (status != B_OK) {
-		TRACE("cros_ec_kbd: device bring-up failed: %d\n", status);
-		// Non-fatal: the controller is up, the ISR is installed (but
-		// decoding is disabled). The reader thread can retry bring-up.
-	}
-
+	// Device bring-up is deferred to first open (like the PS/2 driver).
+	// This leaves the keyboard available for KDL / early boot code that
+	// reads scan codes directly from the controller. Once a userland
+	// process opens the device, we take full control.
 	d->fOpenCount = 0;
 	d->fIRQInstalled = true;
 
-	TRACE("cros_ec_kbd: ready on IRQ %d\n", d->fIRQ);
+	TRACE("cros_ec_kbd: controller ready on IRQ %d (device bring-up deferred)\n", d->fIRQ);
 
 	*_driverCookie = d;
 
@@ -990,11 +983,13 @@ cros_ec_device_open(void* _deviceCookie, const char* path, int openMode,
 
 	int32 prevCount = atomic_add(&d->fOpenCount, 1);
 
-	// Re-bring-up after tear-down (last close disabled scanning).
+	// Lazy bring-up on first open (like PS/2 probe_keyboard).
+	// Keeps the keyboard available for KDL / early boot until a
+	// userland process actually opens the device.
 	if (prevCount == 0 && !d->fDecodingEnabled) {
 		status_t status = _bring_up_device(d);
 		if (status != B_OK)
-			TRACE("cros_ec_kbd: re-bring-up failed: %d\n", status);
+			TRACE("cros_ec_kbd: bring-up failed: %d\n", status);
 	}
 
 	*_cookie = c;
