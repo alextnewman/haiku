@@ -22,7 +22,7 @@
 extern DeviceList *gDeviceList;
 
 
-#define TRACE_I2C_ATMEL_MXT
+//#define TRACE_I2C_ATMEL_MXT
 #ifdef TRACE_I2C_ATMEL_MXT
 #	define TRACE(x...) dprintf(DRIVER_NAME ": " x)
 #else

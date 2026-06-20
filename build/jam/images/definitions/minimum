@@ -426,11 +426,18 @@ AddFilesToHaikuImage home config settings kernel drivers
 	: $(driverSettingsFiles) ;
 
 local networkSettingsFiles = <network-settings>services
-	<network-settings>hosts ;
+	<network-settings>hosts
+	<network-settings>wireless_networks ;
 
 SEARCH on $(networkSettingsFiles)
 	= [ FDirName $(HAIKU_TOP) data settings network ] ;
 AddFilesToHaikuImage system settings network : $(networkSettingsFiles) ;
+
+# sshd config for live image debugging
+local sshdConfigFiles = <sshd-config>sshd_config ;
+SEARCH on $(sshdConfigFiles)
+	= [ FDirName $(HAIKU_TOP) data system non-packaged etc ssh ] ;
+AddFilesToHaikuImage system non-packaged etc ssh : $(sshdConfigFiles) ;
 
 # repository config and cache files
 local repository ;

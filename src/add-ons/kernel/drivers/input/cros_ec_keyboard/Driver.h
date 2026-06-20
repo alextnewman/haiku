@@ -43,30 +43,26 @@
 // constants
 
 
-static const char* const kDriverModuleName
-	= "drivers/input/cros_ec_keyboard/driver_v1";
-static const char* const kDeviceModuleName
-	= "drivers/input/cros_ec_keyboard/device_v1";
-static const char* const kDevicePath
-	= "input/keyboard/cros_ec/0";
+#define CROS_EC_KBD_DRIVER_MODULE_NAME \
+	"drivers/input/cros_ec_keyboard/driver_v1"
+#define CROS_EC_KBD_DEVICE_MODULE_NAME \
+	"drivers/input/cros_ec_keyboard/device_v1"
+#define CROS_EC_KBD_DEVICE_PATH "input/keyboard/cros_ec/0"
 
-//! ACPI Hardware ID for the ChromeOS EC keyboard device (PS2K in coreboot DSDT).
-static const char* const kACPIHID = "GOOG000A";
+// ACPI Hardware ID for the ChromeOS EC keyboard device (PS2K in coreboot DSDT)
+#define CROS_EC_KBD_ACPI_HID "GOOG000A"
 
-//! Compatible IDs (from _CID package in DSDT).
-static const char* const kACPICIDPnP0303 = "PNP0303";
-static const char* const kACPICIDPnP030B = "PNP030B";
-
+// Compatible IDs (from _CID package in DSDT)
+#define CROS_EC_KBD_ACPI_CID_PNP0303 "PNP0303"
+#define CROS_EC_KBD_ACPI_CID_PNP030B "PNP030B"
 
 
+// Standard port addresses (confirmed by _CRS on WINKY)
+#define CROS_EC_KBD_DATA_PORT 0x60
+#define CROS_EC_KBD_CMD_PORT  0x64
 
-
-//! Standard port addresses (confirmed by _CRS on WINKY).
-static const uint16 kDataPort = 0x60;
-static const uint16 kCmdPort = 0x64;
-
-//! Controller status register bits (read 0x64).
-enum {
+// Controller status register bits (read 0x64)
+enum KbcStatusBits {
 	kStatusOutputBufferFull	= 0x01,
 	kStatusInputBufferFull	= 0x02,
 	kStatusSystemFlag		= 0x04,
@@ -77,8 +73,8 @@ enum {
 	kStatusParity			= 0x80,
 };
 
-//! Controller configuration byte bits.
-enum {
+// Controller configuration byte bits
+enum KbcConfigBits {
 	kConfigKeyboardIntEnable	= 0x01,
 	kConfigAuxIntEnable		= 0x02,
 	kConfigSystemFlag		= 0x04,
@@ -88,8 +84,8 @@ enum {
 	kConfigTranslationEnable	= 0x40,
 };
 
-//! Controller commands (write to 0x64).
-enum {
+// Controller commands (write to 0x64)
+enum KbcControllerCommands {
 	kCtrlReadConfig		= 0x20,
 	kCtrlWriteConfig	= 0x60,
 	kCtrlSelfTest		= 0xAA,
@@ -98,8 +94,8 @@ enum {
 	kCtrlEnableKbdPort	= 0xAE,
 };
 
-//! Keyboard device opcodes (write to 0x60, keyboard port selected).
-enum {
+// Keyboard device opcodes (write to 0x60, keyboard port selected)
+enum KbcDeviceCommands {
 	kDevSetIndicators	= 0xED,
 	kDevScanCodeSet		= 0xF0,
 	kDevIdentify		= 0xF2,
@@ -109,65 +105,57 @@ enum {
 	kDevReset			= 0xFF,
 };
 
-//! Device response/sentinel bytes.
-enum {
+// Device response/sentinel bytes
+enum KbcDeviceResponses {
 	kRespAck			= 0xFA,
 	kRespResend		= 0xFE,
 	kRespSelfTestPassed	= 0xAA,
 	kRespError			= 0xFC,
 };
 
-//! Scan-code prefixes.
-static const uint8 kPrefixE0 = 0xE0;
-static const uint8 kPrefixE1 = 0xE1;
-static const uint8 kPauseMake = 0x15;
+// Scan-code prefixes
+#define kPrefixE0 0xE0
+#define kPrefixE1 0xE1
+#define kPauseMake 0x15
+
+
+// Poll spin interval for status waits (µs)
+#define kPollDelayUs 50
+
+// Controller command timeout (500 ms)
+#define kTimeoutCtrl 500000
+
+// Device ACK timeout (200 ms)
+#define kTimeoutDevAck 200000
+
+// Device response timeout (500 ms)
+#define kTimeoutDevResp 500000
+
+// Device reset ACK timeout (1 s)
+#define kTimeoutResetAck 1000000
+
+// Device reset self-test result timeout (4 s)
+#define kTimeoutResetBat 4000000
+
+// Max bytes to discard in drain
+#define kDrainLimit 16
+
+// Self-test retry count
+#define kSelfTestRetries 5
+
+// Max config-byte reads before giving up on stability
+#define kConfigStableReads 10
 
 
 
+// Key event ring buffer size (power of 2, ISR-safe with mutex in reader)
+#define kKeyRingSize 128
 
 
-//! Poll spin interval for status waits.
-static const bigtime_t kPollDelayUs = 50;
-
-//! Controller command timeout (500 ms).
-static const bigtime_t kTimeoutCtrl = 500000;
-
-//! Device ACK timeout (200 ms).
-static const bigtime_t kTimeoutDevAck = 200000;
-
-//! Device response timeout (500 ms).
-static const bigtime_t kTimeoutDevResp = 500000;
-
-//! Device reset ACK timeout (1 s).
-static const bigtime_t kTimeoutResetAck = 1000000;
-
-//! Device reset self-test result timeout (4 s).
-static const bigtime_t kTimeoutResetBat = 4000000;
-
-//! Max bytes to discard in drain.
-static const uint32 kDrainLimit = 16;
-
-//! Self-test retry count.
-static const uint32 kSelfTestRetries = 5;
-
-//! Max config-byte reads before giving up on stability.
-static const uint32 kConfigStableReads = 10;
-
-
-
-
-
-//! Key event ring buffer size (power of 2, ISR-safe with mutex in reader).
-static const int32 kKeyRingSize = 128;
-
-
-
-
-
-//! Scan-code values that collide with device protocol bytes (§11.5).
-//! These make codes, when released (bit 7 set), equal a protocol byte:
-//!   0xFA (ACK), 0xFE (Resend), 0xAA (BAT), 0xFF (error), 0xF1, 0xF2
-enum {
+// Scan-code values that collide with device protocol bytes (§11.5).
+// These make codes, when released (bit 7 set), equal a protocol byte:
+//   0xFA (ACK), 0xFE (Resend), 0xAA (BAT), 0xFF (error), 0xF1, 0xF2
+enum KbcCollisionCodes {
 	kCollisionFA = 0x5A,	// 0x5A | 0x80 = 0xFA (ACK)
 	kCollisionFE = 0x5E,	// 0x5E | 0x80 = 0xFE (Resend)
 	kCollisionAA = 0x2A,	// 0x2A | 0x80 = 0xAA (BAT)
@@ -181,8 +169,8 @@ enum {
 
 
 struct driver_cookie {
-//! Device open count — up front for guaranteed 8-byte alignment (atomic_add).
-volatile int32				fOpenCount;
+//! Device open count — at offset 0 for guaranteed alignment (atomic_add).
+int32						fOpenCount;
 
 device_node*				fNode;
 acpi_device_module_info*	fACPI;
@@ -210,7 +198,9 @@ bool						fCollisionF1;
 bool						fCollisionF2;
 
 //! Command mode: ISR routes bytes to command response, not decoder.
-bool						fCommandMode;
+//! int32 so that atomic_set/atomic_get can be used from the thread side;
+//! the ISR reads it as a plain load (int32 loads are atomic on all targets).
+int32						fCommandMode;
 
 //! Semaphore signaled by ISR when a command response byte arrives.
 sem_id					fCommandSem;
@@ -247,28 +237,28 @@ bool						fScanningEnabled;
 static inline uint8
 kbc_read_status()
 {
-	return in8(kCmdPort);
+	return in8(CROS_EC_KBD_CMD_PORT);
 }
 
 
 static inline uint8
 kbc_read_data()
 {
-	return in8(kDataPort);
+	return in8(CROS_EC_KBD_DATA_PORT);
 }
 
 
 static inline void
 kbc_write_command(uint8 cmd)
 {
-	out8(cmd, kCmdPort);
+	out8(cmd, CROS_EC_KBD_CMD_PORT);
 }
 
 
 static inline void
 kbc_write_data(uint8 data)
 {
-	out8(data, kDataPort);
+	out8(data, CROS_EC_KBD_DATA_PORT);
 }
 
 
@@ -293,18 +283,12 @@ static status_t _kbc_command(uint8 cmd, const uint8* params,
 static status_t _kbc_read_stable_config(uint8* config);
 
 //! Send a byte to the keyboard device with ACK/Resend retry.
-//! Uses ISR+semaphore when fIRQInstalled; direct polling otherwise.
+//! If useISR is true, uses ISR+semaphore; otherwise direct polling.
 static status_t _kbc_dev_byte(driver_cookie* d, uint8 byte,
-	bigtime_t ackTimeout);
+	bigtime_t ackTimeout, bool useISR);
 
-//! Wait for a response byte from the device after command + params sent.
-//! Uses ISR+semaphore (runtime).
-static status_t _kbc_dev_response(driver_cookie* d, uint8* outByte,
-	bigtime_t timeout);
-
-//! Direct-polling response wait (used during init, before IRQ is armed).
-static status_t _kbc_dev_response_direct(driver_cookie* d, uint8* outByte,
-	bigtime_t timeout);
+//! Direct-polling response wait (used during bring-up and re-init).
+static status_t _kbc_dev_response_direct(uint8* outByte, bigtime_t timeout);
 
 //! Decode a scan code byte (set-1 translated) and enqueue a raw_key_info event.
 //! Full spec compliance: E0/E1 prefixes, collision disambiguation, stray ACK

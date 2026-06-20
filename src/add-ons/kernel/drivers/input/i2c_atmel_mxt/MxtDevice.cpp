@@ -913,6 +913,7 @@ MxtDevice::_ParseT9Message(const uint8* msg, size_t msgSize,
 
 	uint8 area = msg[5];
 	uint8 amplitude = msg[6];
+	(void)amplitude;	// used in TRACE below
 	bool detect = (flags & MXT_T9_DETECT) != 0;
 
 	TRACE("T9: id=0x%02x flags=0x%02x x=%u y=%u area=%u amp=%u\n",
