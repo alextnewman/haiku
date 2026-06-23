@@ -6,11 +6,13 @@
 #define _I2C_ATMEL_MXT_DEVICE_H
 
 
+#include <ACPI.h>
+#include <condition_variable.h>
 #include <i2c.h>
 #include <keyboard_mouse_driver.h>
+#include <lock.h>
 
 #include "ObjectTable.h"
-
 
 #define TRANSFER_BUFFER_SIZE	128
 #define MXT_MSG_SIZE			64
@@ -76,11 +78,38 @@ struct mxt_touch_state {
 };
 
 
+// SPSC ring buffer. MutexLocker protects all buffer access.
+// Read() is non-blocking — returns B_TIMED_OUT if empty.
+// ReadOrWait() wraps Read: tries once, waits on CV if empty, retries.
+#define MXT_RING_CAPACITY	16
+
+class MxtRingBuffer {
+public:
+								MxtRingBuffer();
+
+			void				Write(const mxt_touch_state& state);
+			status_t		Read(mxt_touch_state& state);
+			status_t		ReadOrWait(mxt_touch_state& state);
+
+private:
+			mxt_touch_state		fSamples[MXT_RING_CAPACITY];
+			int32			fReadPos;
+			int32			fWritePos;
+			mutex			fMutex;
+			ConditionVariable	fDataCV;
+};
+
+
+
+
+
 class MxtDevice {
 public:
 								MxtDevice(device_node* parent,
 									i2c_device_interface* i2c,
-									i2c_device i2cCookie);
+									i2c_device i2cCookie,
+									acpi_module_info* acpi,
+									acpi_handle acpiHandle);
 								~MxtDevice();
 
 			status_t			InitCheck() const { return fStatus; }
@@ -100,6 +129,7 @@ public:
 
 			// Full initialization sequence (called from Driver.cpp)
 			status_t			Initialize();
+			void				Uninitialize();
 
 private:
 			// I2C transport
@@ -124,7 +154,7 @@ private:
 
 			// Message queue — read and aggregate
 			status_t			_DrainInitMessages();
-			status_t			_ReadAndAggregateMessages(mxt_touch_state& state);
+			status_t			_DrainAndAggregate(mxt_touch_state& state);
 			status_t			_ProcessMessage(const uint8* msg, size_t msgSize,
 									mxt_touch_state& state);
 			status_t			_ParseT9Message(const uint8* msg, size_t msgSize,
@@ -132,10 +162,13 @@ private:
 			status_t			_ParseT100Message(const uint8* msg, size_t msgSize,
 									mxt_touch_state& state);
 
-			// Input server protocol
-			status_t			_WaitForReport(bigtime_t timeout);
-			status_t			_ReadAndParseReport(touchpad_movement* info,
-									bigtime_t timeout, int& zeroReportCount);
+			// Interrupt / worker thread
+			static int32		_MxtInterrupt(void* data);
+			int32				_MxtInterruptInt();
+			static int32		_WorkerThread(void* data);
+			int32				_WorkerThreadInt();
+			status_t			_StartWorker();
+			void				_StopWorker();
 
 private:
 			status_t			fStatus;
@@ -149,6 +182,15 @@ private:
 
 			i2c_device_interface*	fI2C;
 			i2c_device			fI2CCookie;
+
+			// ACPI — for IRQ discovery via _CRS walk
+			acpi_module_info*		fACPI;
+			acpi_handle			fACPIHandle;
+
+			// Interrupt (from ACPI _CRS)
+			uint8				fIRQ;
+			uint32				fIRQFlags;
+			bool				fIRQInstalled;
 
 			touchpad_specs			fHardwareSpecs;
 
@@ -186,6 +228,15 @@ private:
 			uint16				fTouchYRange;
 			uint16				fTouchXSize;
 			uint16				fTouchYSize;
+
+			// ISR → worker: condvar pulse wakes drain thread
+			ConditionVariable		fEventCV;
+
+			// Worker thread — ISR-scheduled I2C pump
+			thread_id			fWorkerThread;
+
+			// Ring buffer — worker writes, input server drains
+			MxtRingBuffer			fBuffer;
 };
 
 

@@ -34,6 +34,11 @@ DeviceList *gDeviceList = NULL;
 static mutex sDriverLock;
 
 
+struct mxt_open_cookie {
+	MxtDevice*	fDevice;
+};
+
+
 // WINKY I2C slave address (ADDSEL pin pulled high)
 #define MXT_I2C_SLAVE_ADDR	0x4B
 
@@ -63,17 +68,19 @@ i2c_atmel_mxt_open(void* initCookie, const char* path, int flags,
 	if (!device || device->InitCheck() != B_OK)
 		return B_ERROR;
 
-	MxtDevice* devCookie = new(std::nothrow) MxtDevice(*device);
-	if (devCookie == NULL)
+	mxt_open_cookie* c = new(std::nothrow) mxt_open_cookie();
+	if (c == NULL)
 		return B_NO_MEMORY;
 
-	status_t result = devCookie->Open(flags);
+	c->fDevice = device;
+
+	status_t result = device->Open(flags);
 	if (result != B_OK) {
-		delete devCookie;
+		delete c;
 		return result;
 	}
 
-	*_cookie = devCookie;
+	*_cookie = c;
 	return B_OK;
 }
 
@@ -82,7 +89,6 @@ static status_t
 i2c_atmel_mxt_read(void* _cookie, off_t position, void* buffer,
 	size_t* numBytes)
 {
-	TRACE_ALWAYS("unhandled read on i2c_atmel_mxt\n");
 	*numBytes = 0;
 	return B_ERROR;
 }
@@ -92,7 +98,6 @@ static status_t
 i2c_atmel_mxt_write(void* _cookie, off_t position, const void* buffer,
 	size_t* numBytes)
 {
-	TRACE_ALWAYS("unhandled write on i2c_atmel_mxt\n");
 	*numBytes = 0;
 	return B_ERROR;
 }
@@ -101,22 +106,22 @@ i2c_atmel_mxt_write(void* _cookie, off_t position, const void* buffer,
 static status_t
 i2c_atmel_mxt_control(void* _cookie, uint32 op, void* buffer, size_t length)
 {
-	MxtDevice* device = (MxtDevice*)_cookie;
-	if (!device)
+	mxt_open_cookie* c = static_cast<mxt_open_cookie*>(_cookie);
+	if (!c || !c->fDevice)
 		return B_ERROR;
 
 	TRACE("control(%p, %" B_PRIu32 ", %p, %" B_PRIuSIZE ")\n", _cookie, op,
 		buffer, length);
-	return device->Control(op, buffer, length);
+	return c->fDevice->Control(op, buffer, length);
 }
 
 
 static status_t
 i2c_atmel_mxt_close(void* _cookie)
 {
-	MxtDevice* device = (MxtDevice*)_cookie;
-	if (device)
-		device->Close();
+	mxt_open_cookie* c = static_cast<mxt_open_cookie*>(_cookie);
+	if (c && c->fDevice)
+		c->fDevice->Close();
 	return B_OK;
 }
 
@@ -124,29 +129,20 @@ i2c_atmel_mxt_close(void* _cookie)
 static status_t
 i2c_atmel_mxt_free(void* _cookie)
 {
-	MxtDevice* device = (MxtDevice*)_cookie;
-	TRACE("free(%p)\n", device);
+	mxt_open_cookie* c = static_cast<mxt_open_cookie*>(_cookie);
+	if (!c)
+		return B_OK;
 
-	bool deleted = false;
+	MxtDevice* device = c->fDevice;
+	TRACE("free(cookie=%p, device=%p)\n", c, device);
+
 	mutex_lock(&sDriverLock);
-
-	if (device->IsOpen()) {
-		// Another handler of this device is still open so we can't free it
-	} else if (device->IsRemoved()) {
-		// The parent device is removed already and none of its handlers are
-		// open anymore so we can free it here
+	if (device && device->IsRemoved() && !device->IsOpen()) {
 		delete device;
-		deleted = true;
 	}
-
 	mutex_unlock(&sDriverLock);
 
-	// Always delete the cookie to match i2c_elan pattern.
-	// When IsRemoved() is true, we already deleted above.
-	// In all other cases (IsOpen() or neither), delete here to avoid leak.
-	if (!deleted)
-		delete device;
-
+	delete c;
 	return B_OK;
 }
 
@@ -230,16 +226,22 @@ i2c_atmel_mxt_init_driver(device_node* node, void** driverCookie)
 	TRACE_ALWAYS("i2c_atmel_mxt: matched node HID=%s, slave_addr=0x%02x\n",
 		hid ? hid : "(null)", slaveAddr);
 
-	device_node* parent;
+	// Get I2C bus interface from the i2c/device/v1 parent
+	device_node* i2cParent = sDeviceManager->get_parent_node(node);
 	i2c_device_interface* i2c;
 	i2c_device i2cCookie;
-
-	parent = sDeviceManager->get_parent_node(node);
-	sDeviceManager->get_driver(parent, (driver_module_info**)&i2c,
+	sDeviceManager->get_driver(i2cParent, (driver_module_info**)&i2c,
 		(void**)&i2cCookie);
-	sDeviceManager->put_node(parent);
+	sDeviceManager->put_node(i2cParent);
 
-	MxtDevice* mxtDevice = new(std::nothrow) MxtDevice(node, i2c, i2cCookie);
+	// Get ACPI handle from our node (stored by I2C bus manager)
+	uint64 acpiHandleRaw = 0;
+	sDeviceManager->get_attr_uint64(node, ACPI_DEVICE_HANDLE_ITEM,
+		&acpiHandleRaw, true);
+	acpi_handle acpiHandle = (acpi_handle)acpiHandleRaw;
+
+	MxtDevice* mxtDevice = new(std::nothrow) MxtDevice(node, i2c, i2cCookie,
+		sACPI, acpiHandle);
 	if (mxtDevice == NULL) {
 		ERROR("failed to allocate MXT device\n");
 		return B_NO_MEMORY;

@@ -10,28 +10,178 @@
 #include "Driver.h"
 #include "MxtDevice.h"
 
+#include <arch/int.h>
 #include <kernel.h>
+#include <util/AutoLock.h>
 
+#include <new>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <new>
+
+// ACPICA full struct definitions (for ACPI_RESOURCE, ACPI_RESOURCE_TYPE_*, etc.)
+#include "acpi.h"
 
 
-// The maXTouch device maintains an internal circular message buffer.
-// When it overflows, old messages are dropped — the hardware does lossy
-// sampling for us. We block until messages arrive (ISR emulation), drain
-// the queue, and return. No worker thread needed; the device queue is
-// our FIFO and the input server's RT thread is our wait context.
+// RAII guard for I2C bus acquisition. Releases on scope exit so that
+// early returns, breaks, or exceptions never leak the bus lock.
+struct I2cBusGuard {
+	i2c_device_interface*	bus;
+	i2c_device			cookie;
+	bool				acquired;
 
-// Cap on B_INFINITE_TIMEOUT from input server. We poll T44 every 1ms;
-// 100ms gives us time to detect device removal via IsRemoved() check.
-#define MXT_POLL_SLEEP_US		1000	// 1ms between T44 checks
-#define MXT_BLOCK_CAP_US		100000	// 100ms max block
+	I2cBusGuard(i2c_device_interface* b, i2c_device c)
+		: bus(b), cookie(c), acquired(false) {}
 
+	status_t Acquire()
+	{
+		status_t status = bus->acquire_bus(cookie);
+		if (status == B_OK)
+			acquired = true;
+		return status;
+	}
+
+	~I2cBusGuard()
+	{
+		if (acquired)
+			bus->release_bus(cookie);
+	}
+};
+
+
+// ACPI _CRS walk context
+struct mxt_crs_context {
+	uint8		irq;
+	uint32		irqFlags;
+};
+
+
+static acpi_status
+_mxt_crs_callback(acpi_resource* res, void* context)
+{
+	mxt_crs_context* crs = static_cast<mxt_crs_context*>(context);
+
+	if (res->Type == ACPI_RESOURCE_TYPE_EXTENDED_IRQ) {
+		crs->irq = res->Data.ExtendedIrq.Interrupts[0];
+		crs->irqFlags = 0;
+		if (res->Data.ExtendedIrq.Triggering == 1)
+			crs->irqFlags |= B_EDGE_TRIGGERED;
+		else
+			crs->irqFlags |= B_LEVEL_TRIGGERED;
+		if (res->Data.ExtendedIrq.Polarity == 0)
+			crs->irqFlags |= B_HIGH_ACTIVE_POLARITY;
+		else
+			crs->irqFlags |= B_LOW_ACTIVE_POLARITY;
+	} else if (res->Type == ACPI_RESOURCE_TYPE_IRQ) {
+		crs->irq = res->Data.Irq.Interrupts[0];
+		crs->irqFlags = 0;
+		if (res->Data.Irq.Triggering == 1)
+			crs->irqFlags |= B_EDGE_TRIGGERED;
+		else
+			crs->irqFlags |= B_LEVEL_TRIGGERED;
+		if (res->Data.Irq.Polarity == 0)
+			crs->irqFlags |= B_HIGH_ACTIVE_POLARITY;
+		else
+			crs->irqFlags |= B_LOW_ACTIVE_POLARITY;
+	}
+	return AE_OK;
+}
+
+
+
+// ----------------------------------------------------------------#
+// MxtRingBuffer -- SPSC ring, MutexLocker protects all access
+// ----------------------------------------------------------------#
+
+MxtRingBuffer::MxtRingBuffer()
+	:	fReadPos(0),
+		fWritePos(0)
+{
+	mutex_init(&fMutex, "MxtRing lock");
+	fDataCV.Init(this, "MxtRingBuffer");
+}
+
+
+void
+MxtRingBuffer::Write(const mxt_touch_state& state)
+{
+	{
+		MutexLocker lock(&fMutex);
+
+		int next = (fWritePos + 1) % MXT_RING_CAPACITY;
+		if (next == fReadPos) {
+			// Ring full — advance read pos to drop oldest sample.
+			fReadPos = (fReadPos + 1) % MXT_RING_CAPACITY;
+		}
+
+		fSamples[fWritePos] = state;
+		fWritePos = next;
+
+		// Pulse on every write — reader may have missed a prior pulse
+		// and will go back to sleep if it finds the ring empty.
+		fDataCV.NotifyOne();
+	}
+}
+
+
+status_t
+MxtRingBuffer::Read(mxt_touch_state& state)
+{
+	MutexLocker lock(&fMutex);
+
+	if (fReadPos == fWritePos)
+		return B_TIMED_OUT;
+
+	// Drain all available samples and aggregate into one result.
+	uint32 sumX = 0;
+	uint32 sumY = 0;
+	uint32 sumPressure = 0;
+	bool anyButton = false;
+	int maxFingers = 0;
+	int n = 0;
+
+	while (fReadPos != fWritePos) {
+		const mxt_touch_state& s = fSamples[fReadPos];
+		fReadPos = (fReadPos + 1) % MXT_RING_CAPACITY;
+
+		sumX += s.x;
+		sumY += s.y;
+		sumPressure += s.pressure;
+		if (s.button)
+			anyButton = true;
+		if (s.fingers > maxFingers)
+			maxFingers = s.fingers;
+		n++;
+	}
+
+	state.x = (uint16)(sumX / n);
+	state.y = (uint16)(sumY / n);
+	state.pressure = (uint8)(sumPressure / n);
+	state.button = anyButton;
+	state.fingers = (uint8)maxFingers;
+	state.contactCount = n;
+
+	return B_OK;
+}
+
+
+status_t
+MxtRingBuffer::ReadOrWait(mxt_touch_state& state)
+{
+	// Try non-blocking read first (mutex inside Read).
+	status_t result = Read(state);
+	if (result == B_OK)
+		return result;
+
+	// Ring was empty — endless cancelable wait for writer notification.
+	// CV uses its own internal lock, no mutex needed here.
+	fDataCV.Wait();
+
+	// Notification received — try read again under mutex.
+	return Read(state);
+}
 
 MxtDevice::MxtDevice(device_node* parent, i2c_device_interface* i2c,
-	i2c_device i2cCookie)
+	i2c_device i2cCookie, acpi_module_info* acpi, acpi_handle acpiHandle)
 	:	fStatus(B_NO_INIT),
 		fOpenCount(0),
 		fRemoved(false),
@@ -39,6 +189,11 @@ MxtDevice::MxtDevice(device_node* parent, i2c_device_interface* i2c,
 		fParent(parent),
 		fI2C(i2c),
 		fI2CCookie(i2cCookie),
+		fACPI(acpi),
+		fACPIHandle(acpiHandle),
+		fIRQ(0),
+		fIRQFlags(0),
+		fIRQInstalled(false),
 		fHasT9(false),
 		fHasT100(false),
 		fT9Address(0),
@@ -60,9 +215,13 @@ MxtDevice::MxtDevice(device_node* parent, i2c_device_interface* i2c,
 		fTouchXRange(0),
 		fTouchYRange(0),
 		fTouchXSize(0),
-		fTouchYSize(0)
+		fTouchYSize(0),
+		fEventCV(),
+		fWorkerThread(B_BAD_VALUE)
 {
 	TRACE("Creating MXT device\n");
+
+	fEventCV.Init(this, "MxtDevice");
 
 	// Initialize hardware specs defaults
 	fHardwareSpecs.areaStartX = 0;
@@ -78,7 +237,20 @@ MxtDevice::MxtDevice(device_node* parent, i2c_device_interface* i2c,
 
 MxtDevice::~MxtDevice()
 {
+	Uninitialize();
 	free(fPublishPath);
+}
+
+
+void
+MxtDevice::Uninitialize()
+{
+	// Stop worker before removing IRQ — worker may still be draining.
+	_StopWorker();
+
+	if (fIRQInstalled)
+		remove_io_interrupt_handler(fIRQ, _MxtInterrupt, this);
+	fIRQInstalled = false;
 }
 
 
@@ -91,6 +263,32 @@ MxtDevice::SetPublishPath(char* publishPath)
 {
 	free(fPublishPath);
 	fPublishPath = publishPath;
+}
+
+
+// Convert aggregated touch state to Haiku touchpad_movement
+static void
+_StateToMovement(const mxt_touch_state& state, touchpad_movement* info)
+{
+	memset(info, 0, sizeof(*info));
+	info->xPosition = state.x;
+	info->yPosition = state.y;
+	info->zPressure = state.pressure;
+	info->buttons = state.button ? 1 : 0;
+
+	if (state.contactCount > 0)
+		info->fingers = (1u << MIN(state.contactCount, 32)) - 1;
+
+	if (state.contactCount <= 1) {
+		info->fingerWidth = 4;
+	} else {
+		info->fingerWidth = MIN(15, 4 + state.contactCount);
+	}
+
+	TRACE("Touch: contacts=%d, x=%" B_PRIu32 " y=%" B_PRIu32
+		" btn=%u, pressure=%" B_PRIu8 "\n",
+		state.contactCount, info->xPosition, info->yPosition,
+		info->buttons, (uint32)info->zPressure);
 }
 
 
@@ -121,7 +319,6 @@ MxtDevice::Control(uint32 op, void* buffer, size_t length)
 		{
 			touchpad_read read;
 			memset(&read, 0, sizeof(read));
-			int zeroReportCount = 0;
 
 			if (length < sizeof(touchpad_read))
 				return B_BUFFER_OVERFLOW;
@@ -132,21 +329,20 @@ MxtDevice::Control(uint32 op, void* buffer, size_t length)
 
 			read.event = MS_READ_TOUCHPAD;
 
-			while (true) {
-				status_t result = _ReadAndParseReport(
-					&read.u.touchpad, read.timeout, zeroReportCount);
-				if (result == B_INTERRUPTED)
-					return result;
-				if (result == B_BUSY)
-					continue;
-
+			// Read aggregated touch state from ring buffer.
+			// Worker thread drains I2C and appends to the ring;
+			// ReadOrWait() blocks (cancelable) until data is available,
+			// then drains all accumulated samples into one averaged state.
+			mxt_touch_state state;
+			status_t result = fBuffer.ReadOrWait(state);
+			if (result == B_OK) {
+				_StateToMovement(state, &read.u.touchpad);
 				if (!IS_USER_ADDRESS(buffer)
 					|| user_memcpy(buffer, &read, sizeof(read)) != B_OK) {
 					return B_BAD_ADDRESS;
 				}
-
-				return result;
 			}
+			return result;
 		}
 	}
 
@@ -185,99 +381,198 @@ MxtDevice::IsRemoved() const
 
 
 // ----------------------------------------------------------------#
-// Input server protocol — wait and parse
+// Interrupt handler — ISR context, no blocking
+// ----------------------------------------------------------------#
+
+int32
+MxtDevice::_MxtInterrupt(void* data)
+{
+	MxtDevice* device = static_cast<MxtDevice*>(data);
+	return device->_MxtInterruptInt();
+}
+
+
+int32
+MxtDevice::_MxtInterruptInt()
+{
+	// Level-triggered IRQ (§9.3): the device keeps the line asserted
+	// while messages are queued. We pulse the worker thread; it
+	// drains via I2C until T44 returns 0, at which point the device
+	// releases the line.
+	fEventCV.NotifyOne();
+	return B_HANDLED_INTERRUPT;
+}
+
+
+// ----------------------------------------------------------------#
+// Drain one T44 cycle: read count + messages, aggregate into state
+// Returns B_OK with state populated (may be empty if queue drained).
+// Called from worker thread context (NOT ISR).
 // ----------------------------------------------------------------#
 
 status_t
-MxtDevice::_WaitForReport(bigtime_t timeout)
+MxtDevice::_DrainAndAggregate(mxt_touch_state& state)
 {
-	// ISR emulation: block until the device has messages, polling T44
-	// with brief sleeps. The device's circular buffer drops old messages
-	// on overflow — newest events (releases) always survive.
+	memset(&state, 0, sizeof(state));
 
-	if (fT5Address == 0 || fT5MsgSize == 0)
-		return B_NO_INIT;
-
-	// Cap infinite/large timeouts so IsRemoved() can unblock us.
-	bigtime_t effectiveTimeout = timeout;
-	if (effectiveTimeout < 0 || effectiveTimeout > MXT_BLOCK_CAP_US)
-		effectiveTimeout = MXT_BLOCK_CAP_US;
-
-	bigtime_t endTime = system_time() + effectiveTimeout;
-	uint8 addr[2];
-	_EncodeAddr(fT44Address, addr);
-
-	while (!IsRemoved()) {
-		uint8 countBuf[1];
-		status_t status = _FetchBuffer(addr, sizeof(addr), countBuf, 1);
-		if (status == B_OK && countBuf[0] > 0 && countBuf[0] < 0xFF)
-			return B_OK;	// messages available
-
-		bigtime_t remaining = endTime - system_time();
-		if (remaining <= 0)
-			return B_TIMED_OUT;
-
-		snooze(MIN(MXT_POLL_SLEEP_US, remaining));
+	// Acquire the I2C bus and hold it for the entire drain.
+	// RAII guard ensures release on any exit path.
+	I2cBusGuard guard(fI2C, fI2CCookie);
+	if (guard.Acquire() != B_OK) {
+		ERROR("drain: acquire_bus failed\n");
+		return B_ERROR;
 	}
 
-	return B_DEV_NOT_READY;
+	// Per spec §9.4: T44 sits immediately before T5, so a single
+	// burst from T44 returns count byte + first message.
+	uint8 addr[2];
+	_EncodeAddr(fT44Address, addr);
+	size_t readSize = 1 + fT5MsgSize;
+
+	// Write phase: set I2C pointer to T44
+	status_t status = fI2C->exec_command(fI2CCookie, I2C_OP_WRITE_STOP,
+		addr, sizeof(addr), NULL, 0);
+	if (status != B_OK) {
+		ERROR("drain: T44 write failed: %s\n", strerror(status));
+		return status;
+	}
+	snooze(50);
+
+	// Read phase: count + first message in one burst
+	uint8 countMsg[TRANSFER_BUFFER_SIZE];
+	status = fI2C->exec_command(fI2CCookie, I2C_OP_READ_STOP,
+		NULL, 0, countMsg, readSize);
+	if (status != B_OK) {
+		ERROR("drain: T44 read failed: %s\n", strerror(status));
+		return status;
+	}
+
+	uint8 count = countMsg[0];
+	if (count == 0) {
+		// Queue empty — IRQ line will deassert. Signal worker to stop
+		// the inner drain loop and go back to waiting on the CV.
+		return B_BAD_DATA;
+	}
+	if (count >= 0xFF) {
+		// Overflow — hardware dropped old messages. Nothing useful this cycle.
+		return B_BAD_DATA;
+	}
+
+	// Process first message (already in countMsg[1..msgSize])
+	_ProcessMessage(countMsg + 1, fT5MsgSize, state);
+
+	// Read remaining messages (device auto-increments pointer)
+	uint8 msgBuf[MXT_MSG_SIZE];
+	for (uint8 i = 1; i < count; i++) {
+		status = fI2C->exec_command(fI2CCookie, I2C_OP_READ_STOP,
+			NULL, 0, msgBuf, fT5MsgSize);
+		if (status == B_OK)
+			_ProcessMessage(msgBuf, fT5MsgSize, state);
+	}
+
+	// Compute centroid from contacts in this cycle
+	if (state.contactCount > 0) {
+		state.x /= state.contactCount;
+		state.y /= state.contactCount;
+		state.pressure /= state.contactCount;
+		state.fingers = (uint8)state.contactCount;
+	}
+
+	// Apply orientation transform (spec Section 11.1)
+	if (fHasT9 && state.contactCount > 0) {
+		if (fT9Orientation & 0x01) {
+			uint16 tmp = state.x;
+			state.x = state.y;
+			state.y = tmp;
+		}
+		if (fT9Orientation & 0x02)
+			state.x = fTouchXRange - state.x;
+		if (fT9Orientation & 0x04)
+			state.y = fTouchYRange - state.y;
+	}
+
+	// Flip Y for screen space
+	if (state.contactCount > 0)
+		state.y = fTouchYRange - state.y;
+
+	return B_OK;
+}
+
+
+// ----------------------------------------------------------------#
+// Worker thread — ISR-scheduled I2C pump
+// ----------------------------------------------------------------#
+
+int32
+MxtDevice::_WorkerThread(void* data)
+{
+	MxtDevice* device = static_cast<MxtDevice*>(data);
+	return device->_WorkerThreadInt();
+}
+
+
+int32
+MxtDevice::_WorkerThreadInt()
+{
+	while (!IsRemoved()) {
+		// Wait for ISR pulse. The condvar is unconditional — if we're
+		// already draining, the NotifyOne is harmlessly ignored.
+		fEventCV.Wait();
+
+		// Drain all pending T44 cycles. Each cycle produces one
+		// aggregated touch state appended to the ring buffer.
+		// Device keeps IRQ asserted until queue empties (§9.3).
+		// When T44 returns 0, the queue is empty and the IRQ line
+		// will deassert — break back to CV wait (acquiescent).
+		do {
+			mxt_touch_state state;
+			status_t result = _DrainAndAggregate(state);
+			if (result == B_BAD_DATA) {
+				// Queue empty — go back to sleep on CV.
+				break;
+			}
+			if (result != B_OK) {
+				// I2C error — back off and retry on next ISR.
+				ERROR("worker: drain error: %s\n", strerror(result));
+				break;
+			}
+
+			// Append to ring buffer; reader drains on next MS_READ_TOUCHPAD.
+			fBuffer.Write(state);
+
+			// Brief pause between cycles to let device settle and space
+			// I2C transactions.
+			snooze(1000);
+		} while (!IsRemoved());
+	}
+
+	return B_OK;
 }
 
 
 status_t
-MxtDevice::_ReadAndParseReport(touchpad_movement* info, bigtime_t timeout,
-	int& zeroReportCount)
+MxtDevice::_StartWorker()
 {
-	if (IsRemoved())
-		return B_DEV_NOT_READY;
-
-	status_t result = _WaitForReport(timeout);
-	if (result != B_OK) {
-		if (result == B_INTERRUPTED)
-			return result;
-		if (result == B_TIMED_OUT)
-			return result;
-		return B_BUSY;
+	fWorkerThread = spawn_kernel_thread(_WorkerThread,
+		"MXT worker", B_NORMAL_PRIORITY, this);
+	if (fWorkerThread < B_OK) {
+		ERROR("spawn_kernel_thread failed: %s\n", strerror(fWorkerThread));
+		return fWorkerThread;
 	}
-
-	// Messages available — drain queue and aggregate into touch state
-	mxt_touch_state state;
-	memset(&state, 0, sizeof(state));
-
-	result = _ReadAndAggregateMessages(state);
-	if (result != B_OK)
-		return B_BUSY;
-
-	// Build touchpad_movement from aggregated state
-	memset(info, 0, sizeof(*info));
-	info->xPosition = state.x;
-	info->yPosition = state.y;
-	info->zPressure = state.pressure;
-	info->buttons = state.button ? 1 : 0;
-
-	// fingers: bitmask of active contacts (bit n = contact n+1).
-	// TouchpadMovement::two_fingers() uses count_set_bits(fingers).
-	// We report a bitmask matching our contact count.
-	if (state.contactCount > 0)
-		info->fingers = (1u << MIN(state.contactCount, 32)) - 1;
-
-	// fingerWidth: 0=2-finger scroll, 1=3+, 2=pen, 4-7=normal, 8-14=wide, 15=max.
-	// CRITICAL: leaving this at 0 (from memset) triggers two-finger scrolling!
-	// We report 4 (normal single-finger) for one contact, scale up for more.
-	if (state.contactCount == 0) {
-		info->fingerWidth = 4;
-	} else if (state.contactCount == 1) {
-		info->fingerWidth = 4;
-	} else {
-		info->fingerWidth = MIN(15, 4 + state.contactCount);
-	}
-
-	TRACE("Touch: contacts=%d, x=%" B_PRIu32 " y=%" B_PRIu32
-		" btn=%u, pressure=%" B_PRIu8 "\n",
-		state.contactCount, info->xPosition, info->yPosition,
-		info->buttons, info->zPressure);
-
+	resume_thread(fWorkerThread);
 	return B_OK;
+}
+
+
+void
+MxtDevice::_StopWorker()
+{
+	if (fWorkerThread >= B_OK) {
+		// Wake the worker so it can see IsRemoved() and exit.
+		fEventCV.NotifyOne();
+		wait_for_thread(fWorkerThread, NULL);
+		fWorkerThread = B_BAD_VALUE;
+	}
 }
 
 
@@ -743,101 +1038,6 @@ MxtDevice::_DrainInitMessages()
 
 
 status_t
-MxtDevice::_ReadAndAggregateMessages(mxt_touch_state& state)
-{
-	// Read T44 message count + first message in one burst read.
-	// Per spec Section 9.4: the message-count object sits immediately before
-	// the message object, so a single burst returns count byte + first message.
-
-	if (fT44Address == 0 || fT5MsgSize == 0)
-		return B_ERROR;
-
-	uint8 addr[2];
-	_EncodeAddr(fT44Address, addr);
-
-	uint8 buf[MXT_MSG_SIZE];
-	size_t readSize = MIN((size_t)(1 + fT5MsgSize), sizeof(buf));
-	status_t status = _FetchBuffer(addr, sizeof(addr), buf, readSize);
-	if (status != B_OK) {
-		ERROR("T44 read failed: %s\n", strerror(status));
-		return status;
-	}
-
-	uint8 count = buf[0];
-	if (count == 0)
-		return B_OK;	// no messages
-
-	if (count >= 0xFF) {
-		ERROR("invalid message count: %u\n", count);
-		return B_ERROR;
-	}
-
-	// Process first message (already in buf[1..msgSize])
-	status = _ProcessMessage(buf + 1, fT5MsgSize, state);
-	if (status != B_OK)
-		return status;
-
-	// Read remaining messages from T5 address (device auto-increments pointer)
-	uint8 t5Addr[2];
-	_EncodeAddr(fT5Address, t5Addr);
-
-	for (uint8 i = 1; i < count; i++) {
-		status = _FetchBuffer(t5Addr, sizeof(t5Addr), buf, fT5MsgSize);
-		if (status != B_OK) {
-			ERROR("message %u read failed: %s\n", i, strerror(status));
-			break;
-		}
-		_ProcessMessage(buf, fT5MsgSize, state);
-	}
-
-	// Check T6 status for overflow — indicates the device dropped messages
-	// because the queue filled faster than we drained. This is expected during
-	// rapid multi-touch; the device preserves newest events (releases).
-	if (fT6Address != 0) {
-		uint8 t6Status[1];
-		uint8 t6Addr[2];
-		_EncodeAddr(fT6Address, t6Addr);
-		if (_FetchBuffer(t6Addr, sizeof(t6Addr), t6Status, 1) == B_OK) {
-			if (t6Status[0] & 0x40) {	// bit 6 = overflow
-				TRACE("T6 overflow — device dropped old messages\n");
-			}
-		}
-	}
-
-	// Compute centroid from all active contacts
-	if (state.contactCount > 0) {
-		state.x /= state.contactCount;
-		state.y /= state.contactCount;
-		state.pressure /= state.contactCount;
-		state.fingers = (uint8)state.contactCount;
-	}
-
-	// Apply orientation transform (spec Section 11.1)
-	if (fHasT9 && state.contactCount > 0) {
-		if (fT9Orientation & 0x01) {		// switch X/Y
-			uint16 tmp = state.x;
-			state.x = state.y;
-			state.y = tmp;
-		}
-		if (fT9Orientation & 0x02) {		// invert X
-			state.x = fTouchXRange - state.x;
-		}
-		if (fT9Orientation & 0x04) {		// invert Y
-			state.y = fTouchYRange - state.y;
-		}
-	}
-
-	// Flip Y for screen space: device Y=0 is top of touchpad,
-	// screen Y=0 is bottom. Always apply regardless of orientation.
-	if (state.contactCount > 0) {
-		state.y = fTouchYRange - state.y;
-	}
-
-	return B_OK;
-}
-
-
-status_t
 MxtDevice::_ProcessMessage(const uint8* msg, size_t msgSize,
 	mxt_touch_state& state)
 {
@@ -995,6 +1195,22 @@ MxtDevice::Initialize()
 {
 	TRACE("Starting maXTouch initialization\n");
 
+	// Phase 0: Discover IRQ from ACPI _CRS
+	if (fACPI != NULL && fACPIHandle != NULL) {
+		mxt_crs_context crs = { 0, 0 };
+
+		status_t walkStatus = fACPI->walk_resources(fACPIHandle,
+			(char*)"_CRS", _mxt_crs_callback, &crs);
+
+		if (walkStatus == B_OK && crs.irq > 0) {
+			fIRQ = crs.irq;
+			fIRQFlags = crs.irqFlags;
+			TRACE_ALWAYS("ACPI _CRS: IRQ %d, flags 0x%x\n", fIRQ, fIRQFlags);
+		} else {
+			ERROR("failed to discover IRQ from ACPI _CRS\n");
+		}
+	}
+
 	// Phase 1: Read Information Block
 	status_t status = _ReadInfoBlock();
 	if (status != B_OK) {
@@ -1066,6 +1282,31 @@ MxtDevice::Initialize()
 	if (status != B_OK) {
 		ERROR("failed to apply essential config\n");
 		// Non-fatal — firmware may have set reasonable defaults
+	}
+
+	// Phase 7: Install interrupt handler
+	if (fIRQ > 0) {
+		// Program IO-APIC for this GSI (install_io_interrupt_handler ignores
+		// trigger/polarity flags, same workaround as cros_ec_keyboard)
+		arch_int_configure_io_interrupt(fIRQ, fIRQFlags);
+
+		status = install_io_interrupt_handler(fIRQ, _MxtInterrupt, this, 0);
+		if (status == B_OK) {
+			fIRQInstalled = true;
+			TRACE_ALWAYS("IRQ %d installed (level-triggered, active-low)\n", fIRQ);
+		} else {
+			ERROR("install_io_interrupt_handler failed: %s\n", strerror(status));
+		}
+	} else {
+		ERROR("no IRQ available from ACPI _CRS\n");
+	}
+
+	// Phase 8: Start worker thread — ISR-scheduled I2C pump
+	if (fIRQInstalled) {
+		status = _StartWorker();
+		if (status != B_OK) {
+			ERROR("failed to start worker thread\n");
+		}
 	}
 
 	TRACE("Initialization complete\n");
