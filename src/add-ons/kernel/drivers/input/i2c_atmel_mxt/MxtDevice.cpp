@@ -131,34 +131,26 @@ MxtRingBuffer::Read(mxt_touch_state& state)
 	if (fReadPos == fWritePos)
 		return B_TIMED_OUT;
 
-	// Drain all available samples and aggregate into one result.
-	uint32 sumX = 0;
-	uint32 sumY = 0;
-	uint32 sumPressure = 0;
-	bool anyButton = false;
-	int maxFingers = 0;
-	int n = 0;
+	// Count how many samples are queued.
+	int count = (fWritePos - fReadPos + MXT_RING_CAPACITY) % MXT_RING_CAPACITY;
 
-	while (fReadPos != fWritePos) {
-		const mxt_touch_state& s = fSamples[fReadPos];
-		fReadPos = (fReadPos + 1) % MXT_RING_CAPACITY;
-
-		sumX += s.x;
-		sumY += s.y;
-		sumPressure += s.pressure;
-		if (s.button)
-			anyButton = true;
-		if (s.fingers > maxFingers)
-			maxFingers = s.fingers;
-		n++;
+	if (count > 1) {
+		// Backlog: device produced events faster than the input server
+		// (125 Hz poll) can consume them.  Return the latest position so
+		// the cursor stays responsive — the input server's delta
+		// accumulation and fractional remainder tracking handle the gap.
+		// Reporting the oldest would create a huge spatial jump that
+		// feels like the cursor "leaped" across the screen.
+		int latest = (fWritePos - 1 + MXT_RING_CAPACITY) % MXT_RING_CAPACITY;
+		state = fSamples[latest];
+	} else {
+		// Single sample: normal 1:1 flow during slow movement.  Return it
+		// FIFO-style to preserve smooth trajectory.
+		state = fSamples[fReadPos];
 	}
 
-	state.x = (uint16)(sumX / n);
-	state.y = (uint16)(sumY / n);
-	state.pressure = (uint8)(sumPressure / n);
-	state.button = anyButton;
-	state.fingers = (uint8)maxFingers;
-	state.contactCount = n;
+	// Consume all queued samples — free ring space for the writer.
+	fReadPos = fWritePos;
 
 	return B_OK;
 }
@@ -478,22 +470,27 @@ MxtDevice::_DrainAndAggregate(mxt_touch_state& state)
 		state.fingers = (uint8)state.contactCount;
 	}
 
-	// Apply orientation transform (spec Section 11.1)
-	if (fHasT9 && state.contactCount > 0) {
-		if (fT9Orientation & 0x01) {
-			uint16 tmp = state.x;
-			state.x = state.y;
-			state.y = tmp;
+	// Apply orientation transform (spec Section 11.1), then convert to
+	// screen space.  The device reports Y=0 at its "top" (ACPI header /
+	// display hinge).  Because the touchpad sits below the keyboard, the
+	// device's Y=0 is at the screen bottom --- so we flip Y after the
+	// orientation transform to get display coordinates.
+	if (state.contactCount > 0) {
+		if (fHasT9) {
+			if (fT9Orientation & 0x01) {
+				uint16 tmp = state.x;
+				state.x = state.y;
+				state.y = tmp;
+			}
+			if (fT9Orientation & 0x02)
+				state.x = fTouchXRange - state.x;
+			if (fT9Orientation & 0x04)
+				state.y = fTouchYRange - state.y;
 		}
-		if (fT9Orientation & 0x02)
-			state.x = fTouchXRange - state.x;
-		if (fT9Orientation & 0x04)
-			state.y = fTouchYRange - state.y;
-	}
 
-	// Flip Y for screen space
-	if (state.contactCount > 0)
+		// Screen-space conversion: device Y=0 is at the hinge (screen bottom)
 		state.y = fTouchYRange - state.y;
+	}
 
 	return B_OK;
 }
@@ -514,6 +511,12 @@ MxtDevice::_WorkerThread(void* data)
 int32
 MxtDevice::_WorkerThreadInt()
 {
+	// Track whether we are inside a touch stanza (contacts active).
+	// Used to insert a single zero-contact event on lift — the input
+	// server needs this gesture-end signal to reset its position tracker
+	// and avoid cursor jumps on the next touch.
+	bool inTouchStanza = false;
+
 	while (!IsRemoved()) {
 		// Wait for ISR pulse. The condvar is unconditional — if we're
 		// already draining, the NotifyOne is harmlessly ignored.
@@ -537,12 +540,19 @@ MxtDevice::_WorkerThreadInt()
 				break;
 			}
 
-			// Append to ring buffer; reader drains on next MS_READ_TOUCHPAD.
-			fBuffer.Write(state);
-
-			// Brief pause between cycles to let device settle and space
-			// I2C transactions.
-			snooze(1000);
+			if (state.contactCount > 0) {
+				// Contact data — stream it to the ring.
+				fBuffer.Write(state);
+				inTouchStanza = true;
+			} else if (inTouchStanza) {
+				// Touch → no-touch transition: write a single zero-contact
+				// event so the input server resets its movement tracker.
+				// Without this, stale fPreviousX/Y cause a cursor jump on
+				// the next touch.
+				fBuffer.Write(state);
+				inTouchStanza = false;
+			}
+			// else: already outside a stanza, skip redundant zeros.
 		} while (!IsRemoved());
 	}
 
@@ -957,8 +967,14 @@ MxtDevice::_WriteEssentialConfig()
 			MXT_DEFAULT_T7_IDLE);
 	}
 
-	// T9 Ctrl=0x83: enable scan + report + auto mode
-	// This is critical — without it the controller generates no messages.
+	// T9 Ctrl=0x83: enable scan + report + auto mode.
+	// Bits 7:   enable (1)
+	// Bits 4-6: active touches - 1 (000 = 1, matches Windows crostouchpad4 driver)
+	// Bits 0-1: report mode (00 = message object)
+	// Bits 2-3: auto/move/press config
+	// The Windows reference driver (crostouchpad4-atmel) writes the same value.
+	// Multi-finger detection comes from the device generating multiple T9
+	// messages per cycle, not from the ActiveTouches field.
 	if (fHasT9 && fT9Address != 0) {
 		uint8 encoded[2];
 		_EncodeAddr(fT9Address, encoded);
