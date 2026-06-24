@@ -25,3 +25,6 @@ build/user_config_headers
 
 # clangd related tooling for IDE code completion
 compile_commands.json
+
+# Research directory (reference materials, specs, notes — not source)
+research/
