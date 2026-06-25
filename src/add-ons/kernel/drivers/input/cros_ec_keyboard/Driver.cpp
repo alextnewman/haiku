@@ -265,6 +265,10 @@ _enqueue_key(driver_cookie* d, uint32 keycode, bool isKeydown)
 		d->fEventCV.NotifyOne();
 		return true;
 	}
+
+	//! Ring full — log the drop (always visible, not behind TRACE).
+	dprintf("cros_ec_kbd: RING FULL! keycode=0x%03x %s DROPPED\n",
+		keycode, isKeydown ? "down" : "up");
 	return false;
 }
 
@@ -272,6 +276,9 @@ _enqueue_key(driver_cookie* d, uint32 keycode, bool isKeydown)
 static void
 _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 {
+	TRACE("decode 0x%02x ext=%d rel=%d\n",
+		byte, d->fExtendedMode, d->fIsRelease);
+
 	// ── Phase 1: Extended prefixes (§11.3) ──────────────────────────
 	// E0 starts a one-byte extended code (right modifiers, arrows, etc.).
 	if (byte == kPrefixE0) {
@@ -298,10 +305,6 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 				// Full sequence E1 1D 45 received → Pause key press.
 				_enqueue_key(d, kPauseKeycode, true);
 			}
-		} else {
-			// Unexpected byte in Pause sequence; abort.
-			TRACE("cros_ec_kbd: bad pause seq byte 0x%02x at idx %d\n",
-				byte, d->fPauseSeqIndex);
 		}
 		d->fExtendedMode = 0;
 		d->fPauseSeqIndex = 0;
@@ -312,6 +315,11 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 	// ── Phase 3: Collision tracking for non-extended bytes (§11.5) ──
 	// Only update collision bits when NOT inside an E0-prefixed sequence.
 	// Extended bytes are never reinterpreted as protocol responses.
+	//
+	// When a collision code is recognized (make or break with prior make),
+	// set collisionHandled so that Phase 4 skips the sentinel check -- the
+	// byte is a valid key event, not a protocol response.
+	bool collisionHandled = false;
 	if (d->fExtendedMode == 0) {
 		uint8 code = byte & 0x7F;
 		bool isBreak = (byte & 0x80) != 0;
@@ -322,8 +330,10 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 					if (!d->fCollisionFA)
 						return;	// ACK byte, no prior make → ignore
 					d->fCollisionFA = false;
+					collisionHandled = true;
 				} else {
 					d->fCollisionFA = true;
+					collisionHandled = true;
 				}
 				break;
 			case kCollisionFE:
@@ -331,8 +341,10 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 					if (!d->fCollisionFE)
 						return;	// Resend byte, no prior make → ignore
 					d->fCollisionFE = false;
+					collisionHandled = true;
 				} else {
 					d->fCollisionFE = true;
+					collisionHandled = true;
 				}
 				break;
 			case kCollisionAA:
@@ -340,8 +352,10 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 					if (!d->fCollisionAA)
 						return;	// BAT byte, no prior make → ignore
 					d->fCollisionAA = false;
+					collisionHandled = true;
 				} else {
 					d->fCollisionAA = true;
+					collisionHandled = true;
 				}
 				break;
 			case kCollisionFF:
@@ -349,8 +363,10 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 					if (!d->fCollisionFF)
 						return;	// Overrun byte, no prior make → ignore
 					d->fCollisionFF = false;
+					collisionHandled = true;
 				} else {
 					d->fCollisionFF = true;
+					collisionHandled = true;
 				}
 				break;
 			case kCollisionF1:
@@ -358,8 +374,10 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 					if (!d->fCollisionF1)
 						return;	// 0xF1 language key, no prior make → ignore
 					d->fCollisionF1 = false;
+					collisionHandled = true;
 				} else {
 					d->fCollisionF1 = true;
+					collisionHandled = true;
 				}
 				break;
 			case kCollisionF2:
@@ -367,8 +385,10 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 					if (!d->fCollisionF2)
 						return;	// 0xF2 language key, no prior make → ignore
 					d->fCollisionF2 = false;
+					collisionHandled = true;
 				} else {
 					d->fCollisionF2 = true;
+					collisionHandled = true;
 				}
 				break;
 			default:
@@ -377,10 +397,13 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 	}
 
 	// ── Phase 4: Protocol sentinel bytes (§9.1, §11.4) ──────────────
+	// Skip sentinel check when Phase 3 handled a collision code -- the byte
+	// is a valid key event (e.g., Left Shift break 0xAA), not a protocol byte.
 
 	// §11.7: Spontaneous reset detection.
 	// 0xAA (BAT) as a make code means the device reset itself.
-	if (byte == kRespSelfTestPassed) {
+	if (!collisionHandled && byte == kRespSelfTestPassed) {
+		TRACE("spontaneous reset (BAT)\n");
 		d->fDecodingEnabled = false;
 		d->fNeedReinit = true;
 		d->fExtendedMode = 0;
@@ -390,7 +413,7 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 	}
 
 	// §15.12: Tolerate stray ACK/Resend outside a command transaction.
-	if (byte == kRespAck || byte == kRespResend)
+	if (!collisionHandled && (byte == kRespAck || byte == kRespResend))
 		return;
 
 	// §11.4: 0xF0 break prefix (set 2/3 artifact -- tolerate in translated).
@@ -402,7 +425,7 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 	}
 
 	// §11.4: 0xFF = overrun / "too many keys".
-	if (byte == 0xFF) {
+	if (!collisionHandled && byte == 0xFF) {
 		d->fExtendedMode = 0;
 		d->fIsRelease = false;
 		return;
@@ -423,7 +446,6 @@ _cros_ec_decode_byte(driver_cookie* d, uint8 byte)
 
 	// Ignore codes outside the keymap range.
 	if (code == 0 || code > B_COUNT_OF(kATKeycodeMap)) {
-		TRACE("cros_ec_kbd: out-of-range scan code 0x%02x\n", code);
 		d->fIsRelease = false;
 		return;
 	}
@@ -1130,6 +1152,7 @@ _read_keyboard_packet(driver_cookie* d, raw_key_info* out, bool isDebugger)
 	for (;;) {
 		// Handle spontaneous reset recovery.
 		if (d->fNeedReinit && d->fDecodingEnabled == false) {
+			TRACE("reader: spontaneous reset detected, reinit\n");
 			mutex_unlock(&d->fLock);
 			_reinit_device(d);
 			mutex_lock(&d->fLock);
