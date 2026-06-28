@@ -29,7 +29,7 @@
 #include <AutoDeleter.h>
 
 
-//#define TRACE_MMC_DISK
+#define TRACE_MMC_DISK
 #ifdef TRACE_MMC_DISK
 #	define TRACE(x...) dprintf("\33[33mmmc_disk:\33[0m " x)
 #else
@@ -95,15 +95,14 @@ struct mmc_disk_csd {
 struct mmc_disk_ext_csd {
 	uint8 data[512];
 
-	// DEVICE_CAPACITY field — bytes 236-239 (big-endian uint32_t).
-	// Per JESD84-B51: capacity = (value + 1) × 512 bytes when
-	// EXT_CSD_CLASS_6_CAP[185] == 0x01.
-	uint32_t device_capacity() const
+	// SEC_COUNT field — bytes [215:212] (little-endian uint32_t).
+	// Per JESD84-B50.1 §7.4.48: LSB is byte [212], capacity = SEC_COUNT × 512 bytes.
+	uint32_t sec_count() const
 	{
-		return (static_cast<uint32_t>(data[236]) << 24)
-		     | (static_cast<uint32_t>(data[237]) << 16)
-		     | (static_cast<uint32_t>(data[238]) << 8)
-		     | static_cast<uint32_t>(data[239]);
+		return static_cast<uint32_t>(data[212])
+		     | (static_cast<uint32_t>(data[213]) << 8)
+		     | (static_cast<uint32_t>(data[214]) << 16)
+		     | (static_cast<uint32_t>(data[215]) << 24);
 	}
 
 	uint8 ext_csd_revision() const { return data[192]; }
@@ -158,7 +157,7 @@ compute_geometry_from_csd(const mmc_disk_csd& csd, card_type type,
 
 // ============================================================================
 // compute_geometry_from_ext_csd — computes device_geometry from EXT_CSD.
-// For MMC_EXT_CAPACITY cards: capacity is in bytes 236-239.
+// Per JESD84-B50.1 §7.4.48: SEC_COUNT [215:212], little-endian, capacity = SEC_COUNT × 512.
 // ============================================================================
 
 static status_t
@@ -171,17 +170,16 @@ compute_geometry_from_ext_csd(const mmc_disk_ext_csd& extCsd,
 	geometry->write_once = false;
 	geometry->bytes_per_sector = 512;
 
-	// EXT_CSD bytes 236-239: DEVICE_CAPACITY (big-endian uint32_t).
-	// Per JESD84-B51, when EXT_CSD_CLASS_6_CAP[185] == 0x01:
-	//   capacity = (value + 1) × 512 bytes
-	uint32 capacitySectors = extCsd.device_capacity() + 1;
+	// SEC_COUNT [215:212]: little-endian sector count.
+	// Device density = SEC_COUNT × 512 bytes (§7.4.48).
+	uint32 capacitySectors = extCsd.sec_count();
 
 	// Use conventional CHS values for large devices.
 	geometry->sectors_per_track = 63;
 	geometry->head_count = 16;
 	geometry->cylinder_count = static_cast<uint32>(capacitySectors / (63 * 16));
 
-	TRACE("EXT_CSD capacity: %" PRIu32 " sectors (%" PRIu64 " bytes)\n",
+	TRACE("EXT_CSD SEC_COUNT: %" PRIu32 " sectors (%" PRIu64 " bytes)\n",
 		capacitySectors,
 		static_cast<uint64>(static_cast<off_t>(capacitySectors) * geometry->bytes_per_sector));
 
@@ -459,8 +457,6 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 		case CARD_TYPE_SDHC:
 		case CARD_TYPE_MMC: {
 			// Read CSD register via CMD9 for SD/SDHC/MMC cards.
-			// The SDHCI controller writes the 128-bit CSD directly into
-			// the struct buffer — no byte-swapping needed on LE x86_64.
 			mmc_disk_csd csd;
 			status_t status = info->mmc->execute_command(info->parent,
 				info->parentCookie, 0, SEND_CSD,
@@ -504,15 +500,13 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 		}
 
 		case CARD_TYPE_MMC_EXTENDED_CAPACITY: {
-			// eMMC EXT_CAPACITY: read EXT_CSD via MMC_SEND_EXT_CSD (CMD8).
-			// Argument = RCA << 16 | index (byte offset to read from).
+			// eMMC EXT_CAPACITY: read EXT_CSD via CMD8 (512-byte data read).
+			// Per spec Section 12.1 step 8: must use data phase, not execute_command.
 			mmc_disk_ext_csd extCsd;
 			memset(&extCsd, 0, sizeof(extCsd));
 
-			status_t status = info->mmc->execute_command(info->parent,
-				info->parentCookie, 0, MMC_SEND_EXT_CSD,
-				static_cast<uint32>(info->rca) << 16 | 236,
-				reinterpret_cast<uint32*>(&extCsd.data));
+			status_t status = info->mmc->read_ext_csd(info->parent,
+				info->parentCookie, info->rca, extCsd.data);
 			if (status != B_OK) {
 				ERROR("Failed to read EXT_CSD: %s\n", strerror(status));
 				sDeviceManager->put_node(info->parent);
@@ -522,10 +516,20 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 				return status;
 			}
 
-			TRACE("EXT_CSD rev: %d, capacity bytes: %" PRIx8 " %" PRIx8
+			TRACE("EXT_CSD rev: %d, SEC_COUNT bytes [212-215]: %" PRIx8 " %" PRIx8
 				" %" PRIx8 " %" PRIx8 "\n", extCsd.ext_csd_revision(),
-				extCsd.data[236], extCsd.data[237], extCsd.data[238],
-				extCsd.data[239]);
+				extCsd.data[212], extCsd.data[213], extCsd.data[214],
+				extCsd.data[215]);
+			// Dump raw EXT_CSD: SEC_COUNT [215:212] (LE), EXT_CSD_REV [192].
+			TRACE("EXT_CSD raw [208-224]: ");
+			for (int i = 208; i <= 224; i++)
+				TRACE("%02x ", extCsd.data[i]);
+			TRACE("\n");
+			// Also dump old (wrong) range for comparison.
+			TRACE("EXT_CSD raw [232-248]: ");
+			for (int i = 232; i <= 248; i++)
+				TRACE("%02x ", extCsd.data[i]);
+			TRACE("\n");
 
 			status = compute_geometry_from_ext_csd(extCsd, &info->geometry);
 			if (status != B_OK) {
@@ -636,7 +640,7 @@ mmc_block_uninit_device(void* _cookie)
 static status_t
 mmc_block_open(void* _info, const char* path, int openMode, void** _cookie)
 {
-	CALLED();
+	//CALLED();
 	mmc_disk_driver_info* info = (mmc_disk_driver_info*)_info;
 
 	// allocate cookie
@@ -666,7 +670,7 @@ static status_t
 mmc_block_close(void* cookie)
 {
 	//mmc_disk_handle* handle = (mmc_disk_handle*)cookie;
-	CALLED();
+	//CALLED();
 
 	return B_OK;
 }
@@ -675,7 +679,7 @@ mmc_block_close(void* cookie)
 static status_t
 mmc_block_free(void* cookie)
 {
-	CALLED();
+	//CALLED();
 	mmc_disk_handle* handle = (mmc_disk_handle*)cookie;
 
 	delete handle;
@@ -686,7 +690,7 @@ mmc_block_free(void* cookie)
 static status_t
 mmc_block_read(void* cookie, off_t position, void* buffer, size_t* _length)
 {
-	CALLED();
+	//CALLED();
 	mmc_disk_handle* handle = (mmc_disk_handle*)cookie;
 
 	size_t length = *_length;
@@ -714,7 +718,7 @@ static status_t
 mmc_block_write(void* cookie, off_t position, const void* buffer,
 	size_t* _length)
 {
-	CALLED();
+	//CALLED();
 	mmc_disk_handle* handle = (mmc_disk_handle*)cookie;
 
 	size_t length = *_length;
@@ -741,7 +745,7 @@ mmc_block_write(void* cookie, off_t position, const void* buffer,
 static status_t
 mmc_block_io(void* cookie, io_request* request)
 {
-	CALLED();
+	//CALLED();
 	mmc_disk_handle* handle = (mmc_disk_handle*)cookie;
 
 	if ((request->Offset() + (off_t)request->Length()) > handle->info->DeviceSize())

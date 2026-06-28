@@ -90,17 +90,20 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 			|| strcmp(hid, "INT33BD") == 0) {
 			TRACE("BayTrail SDHCI controller detected (HID=%s)\n", hid);
 			quirks = SDHCI_QUIRK_BROKEN_PRESET_VALUES
-				| SDHCI_QUIRK_POWER_ON_DELAY_MS;
+				| SDHCI_QUIRK_POWER_ON_DELAY_MS
+				| SDHCI_QUIRK_TIMEOUT_CLOCK_FROM_SD_CLK;
 
-			// BYT eMMC controller: STOP_TRANSMISSION needs busy flag.
+			// BYT eMMC controller: STOP_TRANSMISSION needs busy flag,
+			// and has a dedicated hardware reset line.
 			if (strcmp(hid, "80860F14") == 0) {
 				const char* uid = NULL;
 				gDeviceManager->get_attr_string(node, ACPI_DEVICE_UID_ITEM,
 					&uid, false);
 				// UID=1 is the primary eMMC controller on BYT.
 				if (uid != NULL && strcmp(uid, "1") == 0) {
-					quirks |= SDHCI_QUIRK_STOP_TRANSMISSION_BUSY;
-					TRACE("BYT quirk: STOP_TRANSMISSION will require busy flag\n");
+					quirks |= SDHCI_QUIRK_STOP_TRANSMISSION_BUSY
+						| SDHCI_QUIRK_EMMC_HW_RESET;
+					TRACE("BYT quirk: STOP_TRANSMISSION busy + eMMC hw reset\n");
 				}
 			}
 		}
@@ -284,4 +287,6 @@ mmc_bus_interface gSDHCIACPIDeviceModule = {
 	.terminate_bus = terminate_bus,
 	.set_card_type = set_card_type,
 	.restore_after_reset = restore_after_reset,
+	.emmc_hardware_reset = emmc_hardware_reset,
+	.read_ext_csd = read_ext_csd,
 };

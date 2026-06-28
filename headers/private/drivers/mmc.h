@@ -110,6 +110,12 @@ typedef struct mmc_bus_interface {
 		// applies BayTrail-style power-on delay, reconfigures the init clock,
 		// and reinstates interrupt masks. Used by mmc_bus during ACMD41
 		// retry loops to recover from bus resets.
+	void (*emmc_hardware_reset)(void* controller);
+		// Toggle the eMMC hardware reset line (Power Control bit 4).
+		// Per spec Section 12.2: assert >=9us, deassert, wait 500us.
+		// No-op for non-eMMC controllers. Must be called before CMD0.
+	status_t (*read_ext_csd)(void* controller, uint16_t rca, uint8_t* buffer);
+		// Read eMMC EXT_CSD (512-byte data read via CMD8).
 } mmc_bus_interface;
 
 
@@ -126,6 +132,10 @@ typedef struct mmc_device_interface {
 	status_t (*do_io)(device_node* controller, void* cookie, uint16_t rca,
 		uint8_t command, IOOperation* operation, bool offsetAsSectors);
 		// Execute a command that involves a data transfer.
+	status_t (*read_ext_csd)(device_node* controller, void* cookie,
+		uint16_t rca, uint8_t* buffer);
+		// Read eMMC EXT_CSD (512 bytes) via CMD8 data read.
+		// Helper because execute_command has no data phase support.
 	void (*set_bus_width)(device_node* controller, void* cookie, int width);
 		// Set the data bus width to 1, 4 or 8 bit mode.
 } mmc_device_interface;

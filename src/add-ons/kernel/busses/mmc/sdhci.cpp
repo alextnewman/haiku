@@ -19,6 +19,7 @@
 #include "acpi.h"
 
 #include <KernelExport.h>
+#include <vm/vm.h>
 
 #include <util/AutoLock.h>
 
@@ -27,6 +28,8 @@
 #include "sdhci.h"
 
 
+// #define TRACE_SDHCI — disabled to reduce syslog noise during data transfers.
+// Re-enable for targeted debugging (eMMC enumeration, etc.)
 //#define TRACE_SDHCI
 #ifdef TRACE_SDHCI
 #	define TRACE(x...) dprintf("\33[33msdhci:\33[0m " x)
@@ -682,6 +685,119 @@ SdhciBus::RestoreAfterReset()
 		| SDHCI_INT_COMMAND_TIMEOUT);
 	fRegisters->interrupt_status_enable |= SDHCI_INT_ERROR_MASK
 		| SDHCI_INT_NORMAL_MASK;
+}
+
+
+void
+SdhciBus::EmmcHardwareReset()
+{
+	if (!(fQuirks & SDHCI_QUIRK_EMMC_HW_RESET)) {
+		TRACE("eMMC hardware reset: not an eMMC controller, skipping\n");
+		return;
+	}
+
+	TRACE("eMMC hardware reset: toggling Power Control bit 4\n");
+
+	// Per spec Section 12.2: assert device reset via Power Control bit 4.
+	// Bit 4 is a vendor extension on BayTrail that drives the eMMC reset line.
+	// Assert reset (set bit 4), hold >= 9us
+	fRegisters->power_control.AssertEmmcReset();
+	snooze(10);
+
+	// Deassert reset (clear bit 4), wait for device internal reset (300-1000us)
+	fRegisters->power_control.DeassertEmmcReset();
+	snooze(500);
+
+	TRACE("eMMC hardware reset: complete\n");
+}
+
+
+status_t
+SdhciBus::ReadExtCsd(uint16_t rca, uint8_t* buffer)
+{
+	// eMMC EXT_CSD read: CMD7 (select) → CMD8 (512-byte data read).
+	// Per spec Section 12.1: card must be selected before data transfers.
+	BPrivate::RecursiveLocker locker(&fBusLock);
+
+	if (fVCState.commandInhibit || fVCState.dataInhibit) {
+		TRACE_ALWAYS("ReadExtCsd: controller busy\n");
+		return B_BUSY;
+	}
+
+	// Select the card (CMD7) — required before any data phase command.
+	uint32_t cmd7Resp;
+	status_t selectStatus = ExecuteCommand(SELECT_DESELECT_CARD,
+		static_cast<uint32>(rca) << 16, &cmd7Resp);
+	if (selectStatus != B_OK) {
+		TRACE_ALWAYS("ReadExtCsd: CMD7 select failed: %s\n", strerror(selectStatus));
+		return selectStatus;
+	}
+
+	// Allocate a DMA-safe contiguous kernel area in 32-bit physical range.
+	virtual_address_restrictions vRestrictions = {};
+	vRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+	physical_address_restrictions pRestrictions = {};
+	pRestrictions.low_address = 0;
+	pRestrictions.high_address = 0x100000000LL; // 32-bit SDMA limit
+	pRestrictions.alignment = 512;
+	pRestrictions.boundary = 0;
+
+	void* dmaBuffer = NULL;
+	area_id area = create_area_etc(B_SYSTEM_TEAM, "sdhci ext_csd",
+		512, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		0, 0, &vRestrictions, &pRestrictions, &dmaBuffer);
+	if (area < B_OK || dmaBuffer == NULL) {
+		TRACE_ALWAYS("ReadExtCsd: failed to allocate DMA area\n");
+		return B_NO_MEMORY;
+	}
+
+	physical_entry entry;
+	if (get_memory_map(dmaBuffer, 512, &entry, 1) != B_OK) {
+		delete_area(area);
+		TRACE_ALWAYS("ReadExtCsd: get_memory_map failed\n");
+		return B_BAD_DATA;
+	}
+	addr_t physAddr = entry.address;
+
+	// Build transaction: CMD8, data read, 1 block of 512 bytes.
+	uint16 transferMode = TransferMode::kRead | TransferMode::kDmaEnable;
+	Transaction* ticket = Transaction::New(MMC_SEND_EXT_CSD,
+		static_cast<uint32>(rca) << 16, Command::kR1Type | Command::kDataPresent,
+		transferMode, NULL, true, physAddr, 512, 1, fTransactionLog.GetNext());
+	if (ticket == nullptr) {
+		delete_area(area);
+		return B_NO_MEMORY;
+	}
+
+	// Queue to worker.
+	Transaction* expected = nullptr;
+	__sync_bool_compare_and_swap(&fPendingTransaction, expected, ticket);
+	WakeWorker();
+
+	// Wait for completion (30s timeout — eMMC may be slow).
+	while (true) {
+		if (ticket->state == Transaction::kDone) {
+			status_t result = ticket->result;
+			if (result == B_OK)
+				memcpy(buffer, dmaBuffer, 512);
+			ticket->Release();
+			delete_area(area);
+			return result;
+		}
+
+		status_t err = acquire_sem_etc(fCallerSem, 1, B_RELATIVE_TIMEOUT,
+			30000000LL);
+		if (err == B_TIMED_OUT) {
+			TRACE("ReadExtCsd: timed out\n");
+			volatile Transaction* current = fPendingTransaction;
+			if (current == ticket) {
+				__sync_bool_compare_and_swap(&fPendingTransaction, ticket, nullptr);
+			}
+			ticket->Release();
+			delete_area(area);
+			return B_TIMED_OUT;
+		}
+	}
 }
 
 
@@ -1392,6 +1508,22 @@ restore_after_reset(void* controller)
 {
 	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
 	bus->RestoreAfterReset();
+}
+
+
+void
+emmc_hardware_reset(void* controller)
+{
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
+	bus->EmmcHardwareReset();
+}
+
+
+status_t
+read_ext_csd(void* controller, uint16_t rca, uint8_t* buffer)
+{
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
+	return bus->ReadExtCsd(rca, buffer);
 }
 
 

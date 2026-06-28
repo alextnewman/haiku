@@ -330,4 +330,6 @@ mmc_bus_interface gSDHCIPCIDeviceModule = {
 	.terminate_bus = terminate_bus,
 	.set_card_type = set_card_type,
 	.restore_after_reset = restore_after_reset,
+	.emmc_hardware_reset = emmc_hardware_reset,
+	.read_ext_csd = read_ext_csd,
 };

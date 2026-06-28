@@ -49,6 +49,11 @@
 		// BayTrail: full software reset turns off bus power. Must re-enable
 		// after reset if a card is present (Section 12.4 of BYT spec).
 
+#define SDHCI_QUIRK_EMMC_HW_RESET		(1 << 5)
+		// eMMC controller: has a dedicated hardware reset line driven via
+		// Power Control register bit 4. Must be toggled before CMD0 for
+		// a clean card state (Section 12.2 of spec).
+
 
 // ============================================================================
 // Controller personality interface — abstracts lifecycle quirks and per-command
@@ -158,6 +163,12 @@ GetCommandConstraints(uint8 command, uint32 quirks)
 		case SD_ERASE:
 			if (quirks & SDHCI_QUIRK_CARD_ON_NEEDS_BUS_ON)
 				c.needsBusResetOnError = true;
+			// BYT: CMD7 (R1b) can timeout due to unreliable busy detection.
+			// Allow retries so a spurious timeout doesn't kill the whole init.
+			if (quirks & SDHCI_QUIRK_TIMEOUT_CLOCK_FROM_SD_CLK) {
+				c.maxRetries = 3;
+				c.timeoutMs = 2000;
+			}
 			break;
 
 		// Data commands — BYT controllers are notorious for data timeouts
@@ -382,6 +393,15 @@ class SdhciBus {
 			// ACMD41 retry loops to recover from bus resets.
 			void				RestoreAfterReset();
 
+			// Toggle the eMMC hardware reset line (Power Control bit 4).
+			// Per spec Section 12.2: assert >=9us, deassert, wait 500us.
+			// No-op if SDHCI_QUIRK_EMMC_HW_RESET is not set on this controller.
+			void				EmmcHardwareReset();
+
+			// Read eMMC EXT_CSD (512-byte data read via CMD8).
+			// execute_command has no data phase support; this sets up the transfer.
+			status_t			ReadExtCsd(uint16_t rca, uint8_t* buffer);
+
 			// IRQ handler calls this to wake the worker. It is purely a
 			// notification — the ISR does NO hardware access.
 			void				WakeWorker();
@@ -588,6 +608,12 @@ class PowerControl {
 		}
 		void PowerOff() { fBits &= ~kBusPowerOn; }
 
+		// eMMC hardware reset via vendor extension (BayTrail bit 4).
+		// Assert the reset line.
+		void AssertEmmcReset() { fBits |= kEmmcDeviceReset; }
+		// Deassert the reset line.
+		void DeassertEmmcReset() { fBits &= ~kEmmcDeviceReset; }
+
 		static const uint8_t k3v3 = 7 << 1;
 		static const uint8_t k3v0 = 6 << 1;
 		static const uint8_t k1v8 = 5 << 1;
@@ -595,6 +621,7 @@ class PowerControl {
 		volatile uint8_t fBits;
 
 		static const uint8_t kBusPowerOn = 1;
+		static const uint8_t kEmmcDeviceReset = 1 << 4;
 } __attribute__((packed));
 
 
@@ -957,6 +984,8 @@ void set_bus_width(void* controller, int width);
 void set_card_type(void* controller, card_type type);
 void terminate_bus(void* controller);
 void restore_after_reset(void* controller);
+void emmc_hardware_reset(void* controller);
+status_t read_ext_csd(void* controller, uint16_t rca, uint8_t* buffer);
 
 extern mmc_bus_interface gSDHCIACPIDeviceModule;
 extern mmc_bus_interface gSDHCIPCIDeviceModule;

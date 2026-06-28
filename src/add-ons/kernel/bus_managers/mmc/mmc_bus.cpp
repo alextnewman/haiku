@@ -155,7 +155,6 @@ status_t
 MMCBus::ExecuteCommand(uint16_t rca, uint8_t command, uint32_t argument,
 	uint32_t* response)
 {
-	CALLED();
 	status_t status = _ActivateDevice(rca);
 	if (status != B_OK)
 		return status;
@@ -168,7 +167,6 @@ status_t
 MMCBus::DoIO(uint16_t rca, uint8_t command, IOOperation* operation,
 	bool offsetAsSectors)
 {
-	CALLED();
 	status_t status = _ActivateDevice(rca);
 	if (status != B_OK)
 		return status;
@@ -200,12 +198,17 @@ MMCBus::SetCardType(card_type type)
 
 
 status_t
+MMCBus::ReadExtCsd(uint16_t rca, uint8_t* buffer)
+{
+	return fController->read_ext_csd(fCookie, rca, buffer);
+}
+
+
+status_t
 MMCBus::_ActivateDevice(uint16_t rca)
 {
-	CALLED();
 	// Do nothing if the device is already activated
 	if (fActiveDevice == rca) {
-		TRACE("Device is active.");
 		return B_OK;
 	}
 
@@ -250,6 +253,11 @@ MMCBus::_DoCardInit(CardInfo* cardInfo)
 	// Use the low speed clock and 1bit bus width for scanning
 	SetClock(400);
 	SetBusWidth(1);
+
+	// eMMC hardware reset (vendor extension on BayTrail).
+	// Per spec Section 12.2: toggle Power Control bit 4 before CMD0
+	// to ensure a clean card state. No-op on non-eMMC controllers.
+	fController->emmc_hardware_reset(fCookie);
 
 	// Reset all cards on the bus — this blocks until GO_IDLE_STATE succeeds.
 	status_t result = fController->execute_command(fCookie, GO_IDLE_STATE, 0, NULL);
@@ -303,6 +311,19 @@ MMCBus::_DoCardInit(CardInfo* cardInfo)
 		probe, &ocr);
 	if (status != B_OK) {
 		TRACE("Card does not implement CMD8, may be a V1 SD or MMC card\n");
+
+		// CMD8 sent without data phase can leave an eMMC in error state
+		// (on eMMC, CMD8 = send EXT_CSD which is a 512-byte data read).
+		// Reset the bus to clear any card-side error before trying MMC.
+		TRACE("Resetting bus after CMD8 failure to clear potential eMMC error state\n");
+		fController->terminate_bus(fCookie);
+		snooze(50000); // 50ms: BYT reset settle time
+		if (InitCheck() != B_OK) {
+			ERROR("Bus reset after CMD8 failed\n");
+			return InitResult::CardBroken;
+		}
+		fController->restore_after_reset(fCookie);
+
 		// Do not check for SDHC support in this case
 		hcs = 0;
 
@@ -312,9 +333,16 @@ MMCBus::_DoCardInit(CardInfo* cardInfo)
 		// cold boot can take 400–800ms before they're ready to answer
 		// CMD1. With 20 retries × 200ms = 4s max budget, we cover the
 		// full BYT initialization window.
+		//
+		// CMD1 argument: voltage window (bits 31-8) + HCS bit for sector
+		// addressing on devices > 2 GiB. Per JEDEC JESD84-B51, the access
+		// mode field in the CMD1 argument tells the card whether we want
+		// byte or sector addressing. Setting HCS (bit 30) requests sector
+		// addressing; the card echoes this back if supported.
+		const uint32 kMmcCmd1Arg = (1 << 31) | (1 << 30) | 0xFF8000;
 		for (int32 retry = 0; retry < 20; retry++) {
 			status = fController->execute_command(fCookie, MMC_SEND_OP_COND,
-				0xFF8000, &ocr);
+				kMmcCmd1Arg, &ocr);
 			if (status != B_OK) {
 				TRACE("MMC CMD1 failed: %s\n", strerror(status));
 				continue;
@@ -569,6 +597,10 @@ MMCBus::_DoCardInit(CardInfo* cardInfo)
 			cardInfo->productSerial, cardInfo->productRevision,
 			cardInfo->manufactureMonth, cardInfo->manufactureYear);
 	}
+
+	// Bus-width switching (ACMD6/CMD6) is deferred to mmc_disk AFTER
+	// CSD/EXT_CSD reads. Spec requires identification (CID, CSD, EXT_CSD)
+	// at 1-bit; widening happens only after card is fully characterized.
 
 	return InitResult::CardFound;
 }

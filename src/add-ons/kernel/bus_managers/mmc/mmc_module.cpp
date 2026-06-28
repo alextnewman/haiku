@@ -181,6 +181,16 @@ mmc_bus_do_io(device_node* node, void* cookie, uint16_t rca, uint8_t command,
 }
 
 
+static status_t
+mmc_bus_read_ext_csd(device_node* node, void* cookie, uint16_t rca,
+	uint8_t* buffer)
+{
+	MMCBus* bus = reinterpret_cast<MMCBus*>(cookie);
+
+	return bus->ReadExtCsd(rca, buffer);
+}
+
+
 static void
 mmc_bus_set_width(device_node* node, void* cookie, int width)
 {
@@ -242,6 +252,7 @@ mmc_device_interface mmc_bus_controller_module = {
 	},
 	mmc_bus_execute_command,
 	mmc_bus_do_io,
+	mmc_bus_read_ext_csd,
 	mmc_bus_set_width
 };
 
