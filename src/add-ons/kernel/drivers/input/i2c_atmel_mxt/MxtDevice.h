@@ -35,7 +35,9 @@
 #define MXT_REPORT_ID_INVALID	0xFF
 
 // Default power config values
-#define MXT_DEFAULT_T7_ACTIVE	20
+// Active = measurement interval in ms: round(1000 / target_rate_hz)
+// 8 ms → 125 Hz, matching the input server's fixed poll rate.
+#define MXT_DEFAULT_T7_ACTIVE	8
 #define MXT_DEFAULT_T7_IDLE		100
 
 // T9 (Multi-Touch) status flags

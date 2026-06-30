@@ -131,26 +131,11 @@ MxtRingBuffer::Read(mxt_touch_state& state)
 	if (fReadPos == fWritePos)
 		return B_TIMED_OUT;
 
-	// Count how many samples are queued.
-	int count = (fWritePos - fReadPos + MXT_RING_CAPACITY) % MXT_RING_CAPACITY;
-
-	if (count > 1) {
-		// Backlog: device produced events faster than the input server
-		// (125 Hz poll) can consume them.  Return the latest position so
-		// the cursor stays responsive — the input server's delta
-		// accumulation and fractional remainder tracking handle the gap.
-		// Reporting the oldest would create a huge spatial jump that
-		// feels like the cursor "leaped" across the screen.
-		int latest = (fWritePos - 1 + MXT_RING_CAPACITY) % MXT_RING_CAPACITY;
-		state = fSamples[latest];
-	} else {
-		// Single sample: normal 1:1 flow during slow movement.  Return it
-		// FIFO-style to preserve smooth trajectory.
-		state = fSamples[fReadPos];
-	}
-
-	// Consume all queued samples — free ring space for the writer.
-	fReadPos = fWritePos;
+	// Return one sample in FIFO order. With T7 active set to 8 ms
+	// (125 Hz), the device produces events at the same rate the input
+	// server consumes them — one sample per poll, no backlog.
+	state = fSamples[fReadPos];
+	fReadPos = (fReadPos + 1) % MXT_RING_CAPACITY;
 
 	return B_OK;
 }
