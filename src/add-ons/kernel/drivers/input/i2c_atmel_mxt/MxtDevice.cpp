@@ -799,6 +799,50 @@ MxtDevice::_ParseObjectTable()
 // OBP configuration — power, touch resolution, essential registers
 // ----------------------------------------------------------------#
 
+//! Write bytes to an object register using the bundled maXTouch I2C
+//! protocol (addr + data in one transaction), then read back and verify.
+//! Each phase is its own full transaction — _ExecCommand acquires/releases
+//! the bus independently, and waits for STOP_DET before returning.
+status_t
+MxtDevice::_WriteObjectVerify(uint16 addr, const uint8* data, size_t len,
+	const char* label)
+{
+	if (len == 0 || len > 8)
+		return B_BAD_VALUE;
+
+	uint8 writeBuf[2 + 8];
+	_EncodeAddr(addr, writeBuf);
+	memcpy(writeBuf + 2, data, len);
+
+	// Write: addr(2 bytes LE) + data(len bytes) in one transaction (STOP)
+	status_t status = _ExecCommand(I2C_OP_WRITE_STOP, writeBuf, 2 + len,
+		NULL, 0);
+	if (status != B_OK) {
+		ERROR("%s: write failed: %s\n", label, strerror(status));
+		return status;
+	}
+
+	// Read-back: separate pointer-set + read transaction
+	uint8 readback[8];
+	status = _FetchBuffer(writeBuf, 2, readback, len);
+	if (status != B_OK) {
+		ERROR("%s: read-back failed: %s\n", label, strerror(status));
+		return status;
+	}
+
+	for (size_t i = 0; i < len; i++) {
+		if (data[i] != readback[i]) {
+			ERROR("%s: write mismatch — wrote 0x%02x, read 0x%02x at offset %zu\n",
+				label, data[i], readback[i], i);
+			return B_ERROR;
+		}
+	}
+
+	TRACE("%s: verified OK (wrote %zu bytes)\n", label, len);
+	return B_OK;
+}
+
+
 status_t
 MxtDevice::_InitializePowerConfig()
 {
@@ -819,7 +863,8 @@ MxtDevice::_InitializePowerConfig()
 
 	fT7Idle = data[0];
 	fT7Active = data[1];
-	TRACE("T7 config: idle=%u, active=%u\n", fT7Idle, fT7Active);
+	TRACE("T7 pre-reset: idle=0x%02x (%u), active=0x%02x (%u)\n",
+		fT7Idle, fT7Idle, fT7Active, fT7Active);
 
 	if (fT7Idle == 0 && fT7Active == 0) {
 		TRACE("T7 is zero, applying defaults\n");
@@ -827,15 +872,10 @@ MxtDevice::_InitializePowerConfig()
 		fT7Active = MXT_DEFAULT_T7_ACTIVE;
 	}
 
-	uint8 writeCmd[4] = { encoded[0], encoded[1], fT7Idle, fT7Active };
-	status = _ExecCommand(I2C_OP_WRITE_STOP, writeCmd, sizeof(writeCmd), NULL, 0);
-	if (status != B_OK) {
-		ERROR("failed to write T7 config\n");
-		return status;
-	}
-
-	TRACE("T7 config written: idle=%u, active=%u\n", fT7Idle, fT7Active);
-	return B_OK;
+	uint8 writeData[2] = { fT7Idle, fT7Active };
+	TRACE("T7 pre-reset write: idle=0x%02x (%u), active=0x%02x (%u)\n",
+		fT7Idle, fT7Idle, fT7Active, fT7Active);
+	return _WriteObjectVerify(fT7Address, writeData, 2, "T7");
 }
 
 
@@ -937,19 +977,14 @@ MxtDevice::_WriteEssentialConfig()
 {
 	status_t status = B_OK;
 
-	// T7 (Power Config): Active=20, Idle=100
+	// T7 (Power Config): write + verify with two-phase I2C protocol
 	if (fT7Address != 0) {
-		uint8 encoded[2];
-		_EncodeAddr(fT7Address, encoded);
-		uint8 t7Cmd[] = { encoded[0], encoded[1], MXT_DEFAULT_T7_ACTIVE,
-			MXT_DEFAULT_T7_IDLE };
-		status = _ExecCommand(I2C_OP_WRITE_STOP, t7Cmd, sizeof(t7Cmd), NULL, 0);
+		uint8 t7Data[2] = { MXT_DEFAULT_T7_IDLE, MXT_DEFAULT_T7_ACTIVE };
+		status = _WriteObjectVerify(fT7Address, t7Data, 2, "T7");
 		if (status != B_OK) {
-			ERROR("failed to write T7 power config\n");
-			return status;
+			ERROR("failed to write T7 power config with verification\n");
+			// Non-fatal — firmware may have set reasonable defaults
 		}
-		TRACE("T7 written: active=%u, idle=%u\n", MXT_DEFAULT_T7_ACTIVE,
-			MXT_DEFAULT_T7_IDLE);
 	}
 
 	// T9 Ctrl=0x83: enable scan + report + auto mode.
@@ -961,28 +996,22 @@ MxtDevice::_WriteEssentialConfig()
 	// Multi-finger detection comes from the device generating multiple T9
 	// messages per cycle, not from the ActiveTouches field.
 	if (fHasT9 && fT9Address != 0) {
-		uint8 encoded[2];
-		_EncodeAddr(fT9Address, encoded);
-		uint8 t9Cmd[] = { encoded[0], encoded[1], 0x83 };
-		status = _ExecCommand(I2C_OP_WRITE_STOP, t9Cmd, sizeof(t9Cmd), NULL, 0);
+		uint8 t9Data = 0x83;
+		status = _WriteObjectVerify(fT9Address, &t9Data, 1, "T9 Ctrl");
 		if (status != B_OK) {
-			ERROR("failed to write T9 Ctrl\n");
-			return status;
+			ERROR("failed to write T9 Ctrl with verification\n");
+			// Non-fatal — firmware may have set reasonable defaults
 		}
-		TRACE("T9 Ctrl written: 0x83\n");
 	}
 
 	// T18 Ctrl=0x00: default interrupt behavior
 	if (fT18Address != 0) {
-		uint8 encoded[2];
-		_EncodeAddr(fT18Address, encoded);
-		uint8 t18Cmd[] = { encoded[0], encoded[1], 0x00 };
-		status = _ExecCommand(I2C_OP_WRITE_STOP, t18Cmd, sizeof(t18Cmd), NULL, 0);
+		uint8 t18Data = 0x00;
+		status = _WriteObjectVerify(fT18Address, &t18Data, 1, "T18 Ctrl");
 		if (status != B_OK) {
-			ERROR("failed to write T18 Ctrl\n");
-			return status;
+			ERROR("failed to write T18 Ctrl with verification\n");
+			// Non-fatal — firmware may have set reasonable defaults
 		}
-		TRACE("T18 Ctrl written: 0x00\n");
 	}
 
 	return status;
@@ -1251,6 +1280,12 @@ MxtDevice::Initialize()
 		fTouchXRange = 1023;
 		fTouchYRange = 1023;
 	}
+
+	// Phase 4b: Initialize power configuration (pre-reset — sets NVM defaults)
+	// Spec §7 Phase 5: read T7, apply defaults if zero, write back.
+	// This ensures the device's NVM has correct values before soft reset.
+	TRACE("Phase 4b: initializing power config (pre-reset)\n");
+	_InitializePowerConfig();	// non-fatal — firmware may have good defaults
 
 	// Phase 5: Soft reset
 	TRACE("Sending soft reset...\n");

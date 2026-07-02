@@ -150,6 +150,9 @@ private:
 			uint8				_ReportIDMaxAt(size_t index) const;
 
 			// Configuration
+			status_t			_WriteObjectVerify(uint16 addr,
+									const uint8* data, size_t len,
+									const char* label);
 			status_t			_InitializePowerConfig();
 			status_t			_WriteEssentialConfig();
 			status_t			_ApplyDefaultConfig();
