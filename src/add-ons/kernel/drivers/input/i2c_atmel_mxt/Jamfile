@@ -16,4 +16,5 @@ KernelAddon i2c_atmel_mxt :
 	Driver.cpp
 	MxtDevice.cpp
 	ObjectTable.cpp
+	TouchEngine.cpp
 ;

@@ -9,6 +9,7 @@
 
 #include "Driver.h"
 #include "MxtDevice.h"
+#include "TouchEngine.h"
 
 #include <arch/int.h>
 #include <kernel.h>
@@ -194,7 +195,8 @@ MxtDevice::MxtDevice(device_node* parent, i2c_device_interface* i2c,
 		fTouchXSize(0),
 		fTouchYSize(0),
 		fEventCV(),
-		fWorkerThread(B_BAD_VALUE)
+		fWorkerThread(B_BAD_VALUE),
+		fTouchEngine(NULL)
 {
 	TRACE("Creating MXT device\n");
 
@@ -225,6 +227,9 @@ MxtDevice::Uninitialize()
 	// Stop worker before removing IRQ — worker may still be draining.
 	_StopWorker();
 
+	delete fTouchEngine;
+	fTouchEngine = NULL;
+
 	if (fIRQInstalled)
 		remove_io_interrupt_handler(fIRQ, _MxtInterrupt, this);
 	fIRQInstalled = false;
@@ -251,21 +256,33 @@ _StateToMovement(const mxt_touch_state& state, touchpad_movement* info)
 	info->xPosition = state.x;
 	info->yPosition = state.y;
 	info->zPressure = state.pressure;
-	info->buttons = state.button ? 1 : 0;
 
-	if (state.contactCount > 0)
-		info->fingers = (1u << MIN(state.contactCount, 32)) - 1;
+	// Button mapping: the engine sets state.button for both physical T19 GPIO
+	// presses and two-finger tap gestures. The input server's
+	// _ClickFingerButtonEmulator converts buttons + finger count into the
+	// correct button identity (left, right, middle).
+	if (state.button)
+		info->buttons = 1;
 
+	// Finger bitmask: preserved directly from engine output.
+	// The engine sets fingers = 0x03 on two-finger tap lift events so the
+	// input server emulator can classify the gesture as a right click.
+	info->fingers = state.fingers;
+
+	// fingerWidth: legacy Synaptics convention used as fallback finger count.
+	// 4-7 = normal width (one finger), 0 = two fingers, 1 = three or more.
 	if (state.contactCount <= 1) {
 		info->fingerWidth = 4;
+	} else if (state.contactCount == 2) {
+		info->fingerWidth = 0;
 	} else {
-		info->fingerWidth = MIN(15, 4 + state.contactCount);
+		info->fingerWidth = 1;
 	}
 
 	TRACE("Touch: contacts=%d, x=%" B_PRIu32 " y=%" B_PRIu32
-		" btn=%u, pressure=%" B_PRIu8 "\n",
+		" btn=%u, fingers=0x%02x, pressure=%" B_PRIu8 "\n",
 		state.contactCount, info->xPosition, info->yPosition,
-		info->buttons, (uint32)info->zPressure);
+		info->buttons, info->fingers, (uint32)info->zPressure);
 }
 
 
@@ -382,7 +399,7 @@ MxtDevice::_MxtInterruptInt()
 
 
 // ----------------------------------------------------------------#
-// Drain one T44 cycle: read count + messages, aggregate into state
+// Drain one T44 cycle: read count + messages, feed touch engine
 // Returns B_OK with state populated (may be empty if queue drained).
 // Called from worker thread context (NOT ISR).
 // ----------------------------------------------------------------#
@@ -432,27 +449,56 @@ MxtDevice::_DrainAndAggregate(mxt_touch_state& state)
 	}
 	if (count >= 0xFF) {
 		// Overflow — hardware dropped old messages. Nothing useful this cycle.
+		ERROR("drain: T44 count=0xFF (overflow)\n");
 		return B_BAD_DATA;
 	}
 
-	// Process first message (already in countMsg[1..msgSize])
-	_ProcessMessage(countMsg + 1, fT5MsgSize, state);
+	TRACE("drain: T44 count=%u, msgSize=%" B_PRIuSIZE "\n", count, readSize);
 
-	// Read remaining messages (device auto-increments pointer)
-	uint8 msgBuf[MXT_MSG_SIZE];
-	for (uint8 i = 1; i < count; i++) {
-		status = fI2C->exec_command(fI2CCookie, I2C_OP_READ_STOP,
-			NULL, 0, msgBuf, fT5MsgSize);
-		if (status == B_OK)
-			_ProcessMessage(msgBuf, fT5MsgSize, state);
-	}
+	// Feed all messages through the touch engine for stateful processing.
+	// The engine tracks individual contacts, persistent button state,
+	// and classifies gestures (move, tap, two-finger tap).
+	if (fTouchEngine != NULL) {
+		// Process first message (already in countMsg[1..msgSize])
+		fTouchEngine->ProcessMessage(countMsg + 1, fT5MsgSize,
+			fT9ReportIDMin, fT9ReportIDMax,
+			fT100ReportIDMin, fT100ReportIDMax,
+			fT19ReportID, fHasT9, fHasT100);
 
-	// Compute centroid from contacts in this cycle
-	if (state.contactCount > 0) {
-		state.x /= state.contactCount;
-		state.y /= state.contactCount;
-		state.pressure /= state.contactCount;
-		state.fingers = (uint8)state.contactCount;
+		// Read remaining messages (device auto-increments pointer)
+		uint8 msgBuf[MXT_MSG_SIZE];
+		for (uint8 i = 1; i < count; i++) {
+			status = fI2C->exec_command(fI2CCookie, I2C_OP_READ_STOP,
+				NULL, 0, msgBuf, fT5MsgSize);
+			if (status == B_OK)
+				fTouchEngine->ProcessMessage(msgBuf, fT5MsgSize,
+					fT9ReportIDMin, fT9ReportIDMax,
+					fT100ReportIDMin, fT100ReportIDMax,
+					fT19ReportID, fHasT9, fHasT100);
+		}
+
+		// Flush engine state into one aggregated touch state
+		fTouchEngine->Flush(&state);
+		TRACE("drain: engine flush contacts=%d, btn=%d, fingers=0x%02x\n",
+			state.contactCount, state.button, state.fingers);
+	} else {
+		// Fallback: legacy aggregate path (no gesture engine)
+		_ProcessMessage(countMsg + 1, fT5MsgSize, state);
+
+		uint8 msgBuf[MXT_MSG_SIZE];
+		for (uint8 i = 1; i < count; i++) {
+			status = fI2C->exec_command(fI2CCookie, I2C_OP_READ_STOP,
+				NULL, 0, msgBuf, fT5MsgSize);
+			if (status == B_OK)
+				_ProcessMessage(msgBuf, fT5MsgSize, state);
+		}
+
+		if (state.contactCount > 0) {
+			state.x /= state.contactCount;
+			state.y /= state.contactCount;
+			state.pressure /= state.contactCount;
+			state.fingers = (uint8)((1u << MIN(state.contactCount, 32)) - 1);
+		}
 	}
 
 	// Apply orientation transform (spec Section 11.1), then convert to
@@ -460,7 +506,7 @@ MxtDevice::_DrainAndAggregate(mxt_touch_state& state)
 	// display hinge).  Because the touchpad sits below the keyboard, the
 	// device's Y=0 is at the screen bottom --- so we flip Y after the
 	// orientation transform to get display coordinates.
-	if (state.contactCount > 0) {
+	if (state.contactCount > 0 || state.fingers != 0) {
 		if (fHasT9) {
 			if (fT9Orientation & 0x01) {
 				uint16 tmp = state.x;
@@ -474,7 +520,8 @@ MxtDevice::_DrainAndAggregate(mxt_touch_state& state)
 		}
 
 		// Screen-space conversion: device Y=0 is at the hinge (screen bottom)
-		state.y = fTouchYRange - state.y;
+		if (state.contactCount > 0)
+			state.y = fTouchYRange - state.y;
 	}
 
 	return B_OK;
@@ -536,6 +583,11 @@ MxtDevice::_WorkerThreadInt()
 				// the next touch.
 				fBuffer.Write(state);
 				inTouchStanza = false;
+			} else if (state.button) {
+				// Button press with no contacts (physical clickpad press
+				// outside of a touch stanza). Stream it so the click is
+				// delivered even when the user presses without touching.
+				fBuffer.Write(state);
 			}
 			// else: already outside a stanza, skip redundant zeros.
 		} while (!IsRemoved());
@@ -1318,6 +1370,17 @@ MxtDevice::Initialize()
 	if (status != B_OK) {
 		ERROR("failed to apply essential config\n");
 		// Non-fatal — firmware may have set reasonable defaults
+	}
+
+	// Phase 6b: Create touch engine (stateful contact/gesture tracking)
+	fTouchEngine = new(std::nothrow) TouchEngine();
+	if (fTouchEngine != NULL) {
+		fTouchEngine->SetResolution(fTouchXRange, fTouchYRange);
+		TRACE("Touch engine initialized (resolution %ux%u)\n",
+			fTouchXRange, fTouchYRange);
+	} else {
+		ERROR("failed to allocate touch engine\n");
+		// Non-fatal — driver will operate without gesture engine
 	}
 
 	// Phase 7: Install interrupt handler

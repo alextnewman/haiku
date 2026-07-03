@@ -14,6 +14,10 @@
 
 #include "ObjectTable.h"
 
+
+// Forward declaration (TouchEngine.h includes this header for mxt_touch_state)
+class TouchEngine;
+
 #define TRANSFER_BUFFER_SIZE	128
 #define MXT_MSG_SIZE			64
 
@@ -242,6 +246,9 @@ private:
 
 			// Ring buffer — worker writes, input server drains
 			MxtRingBuffer			fBuffer;
+
+			// Stateful touch engine — contact tracking, gesture detection
+			TouchEngine*			fTouchEngine;
 };
 
 
