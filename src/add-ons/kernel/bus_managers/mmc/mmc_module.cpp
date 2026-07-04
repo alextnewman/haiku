@@ -182,6 +182,18 @@ mmc_bus_do_io(device_node* node, void* cookie, uint16_t rca, uint8_t command,
 
 
 static status_t
+mmc_bus_do_io_adma2(device_node* node, void* cookie, uint16_t rca,
+	uint8_t command, uint32_t argument, uint16_t transfer_mode,
+	mmc_adma2_descriptor* descriptor_table, uint32_t entry_count)
+{
+	MMCBus* bus = reinterpret_cast<MMCBus*>(cookie);
+
+	return bus->DoIOADMA2(rca, command, argument, transfer_mode,
+		descriptor_table, entry_count);
+}
+
+
+static status_t
 mmc_bus_read_ext_csd(device_node* node, void* cookie, uint16_t rca,
 	uint8_t* buffer)
 {
@@ -197,6 +209,16 @@ mmc_bus_set_width(device_node* node, void* cookie, int width)
 	MMCBus* bus = reinterpret_cast<MMCBus*>(cookie);
 
 	bus->SetBusWidth(width);
+}
+
+
+static status_t
+mmc_bus_set_clock(device_node* node, void* cookie, uint32_t kilohertz)
+{
+	MMCBus* bus = reinterpret_cast<MMCBus*>(cookie);
+
+	bus->SetClock(kilohertz);
+	return B_OK;
 }
 
 
@@ -252,8 +274,10 @@ mmc_device_interface mmc_bus_controller_module = {
 	},
 	mmc_bus_execute_command,
 	mmc_bus_do_io,
+	mmc_bus_do_io_adma2,
 	mmc_bus_read_ext_csd,
-	mmc_bus_set_width
+	mmc_bus_set_width,
+	mmc_bus_set_clock
 };
 
 

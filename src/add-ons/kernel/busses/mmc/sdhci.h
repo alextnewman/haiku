@@ -171,6 +171,19 @@ GetCommandConstraints(uint8 command, uint32 quirks)
 			}
 			break;
 
+		// CMD6/MMC_SWITCH (eMMC) uses R1b — same unreliable busy detection
+		// issue as CMD7 on BYT. Without retries, a single spurious timeout
+		// kills the speed/width upgrade and leaves the eMMC at 400kHz/1-bit.
+		// Note: SD_SET_BUS_WIDTH (ACMD6) shares enum value 6 but uses R1 for
+		// SD cards; the retry constraint is harmless for non-R1b commands.
+		case MMC_SWITCH:
+			if (quirks & SDHCI_QUIRK_TIMEOUT_CLOCK_FROM_SD_CLK) {
+				c.maxRetries = 3;
+				c.timeoutMs = 2000;
+				c.needsBusResetOnError = true;
+			}
+			break;
+
 		// Data commands — BYT controllers are notorious for data timeouts
 		// caused by the timeout clock deriving from the SD clock domain.
 		// When the card enters busy mode or stalls, the timeout counter
@@ -260,6 +273,25 @@ private:
 
 
 // ============================================================================
+// ADMA2 descriptor — 32-bit scatter/gather entry.
+// Per SDHCI spec v3.00 Section 4.4.1: 8 bytes per descriptor, table aligned to
+// 64-byte boundary. Each entry describes one contiguous physical memory segment.
+// ============================================================================
+
+struct Adma2Descriptor {
+	uint16_t	length;		// Bytes in this segment (max 0x3FFF = 16383)
+	uint8_t		attributes;	// 0x06 = valid data; 0x0C = valid + end-of-table
+	uint8_t		reserved;	// Must be zero
+	uint32_t	address;		// 32-bit physical address (little-endian)
+} __attribute__((packed));
+
+// ADMA2 attribute values
+enum Adma2Attributes {
+	ADMA2_VALID			= 0x06,
+	ADMA2_VALID_END		= 0x0C,
+};
+
+// ============================================================================
 // Transaction — ref-counted ticket object.
 //
 // Lifecycle:
@@ -285,10 +317,15 @@ struct Transaction {
 	bool		dataPresent;	// if true, DMA fields below are valid
 
 	// Data phase fields — set in constructor via New()
-	addr_t		dmaAddress;
+	addr_t		dmaAddress;			// SDMA: 32-bit physical address
 	uint16		blockSize;
 	uint32		blockCount;
 	uint32		epoch;			// unique ticket ID
+
+	// ADMA2 fields — set by caller for ADMA2 transfers.
+	// When adma2Table is non-null, the worker uses ADMA2 instead of SDMA.
+	mmc_adma2_descriptor*	adma2Table;	// NULL = use SDMA
+	uint32		adma2EntryCount;		// entries in descriptor table
 
 	// Mutable fields — atomic getter/setter
 	State		state;			// worker sets to kDone on completion
@@ -373,10 +410,20 @@ class SdhciBus {
 									uint32* response);
 
 			// Queue an IO transfer for the worker thread. Transfers data in
-			// 512-byte blocks — each block queued to the worker and waited
-			// upon before proceeding.
+			// 512-byte blocks using SDMA (single physical address). Each block
+			// queued to the worker and waited upon before proceeding.
 			status_t			DoIO(uint8 command, IOOperation* operation,
 									bool offsetAsSectors);
+
+			// Queue an IO transfer using ADMA2 scatter/gather DMA. The caller
+			// builds an Adma2Descriptor table from the IOOperation's DMABuffer
+			// segments; the worker writes the table's physical address to the
+			// ADMA system address register instead of the SDMA register.
+			// admaTable is allocated by the caller and freed after completion.
+			status_t			DoIOADMA2(uint8 command, uint32 argument,
+									uint16 transferMode,
+									mmc_adma2_descriptor* admaTable,
+									uint32 admaEntryCount);
 
 			int32				HandleInterrupt();
 			status_t			InitCheck();
@@ -986,6 +1033,9 @@ void terminate_bus(void* controller);
 void restore_after_reset(void* controller);
 void emmc_hardware_reset(void* controller);
 status_t read_ext_csd(void* controller, uint16_t rca, uint8_t* buffer);
+status_t do_io_adma2(void* controller, uint8_t command, uint32_t argument,
+	uint16_t transfer_mode, mmc_adma2_descriptor* descriptor_table,
+	uint32_t entry_count);
 
 extern mmc_bus_interface gSDHCIACPIDeviceModule;
 extern mmc_bus_interface gSDHCIPCIDeviceModule;

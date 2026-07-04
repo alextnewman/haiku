@@ -543,6 +543,84 @@ SdhciBus::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 }
 
 
+status_t
+SdhciBus::DoIOADMA2(uint8 command, uint32 argument, uint16 transferMode,
+	mmc_adma2_descriptor* admaTable, uint32 admaEntryCount)
+{
+	TRACE("DoIOADMA2(%d, arg=%#x, entries=%u)\n", command, argument, admaEntryCount);
+
+	BPrivate::RecursiveLocker locker(&fBusLock);
+
+	if (admaTable == NULL || admaEntryCount == 0) {
+		TRACE_ALWAYS("DoIOADMA2: no descriptor table\n");
+		return B_BAD_VALUE;
+	}
+
+	// Check VC state — avoids reading hardware directly.
+	if (fVCState.commandInhibit) {
+		TRACE_ALWAYS("Command execution impossible, command inhibit\n");
+		return B_BUSY;
+	}
+	if (fVCState.dataInhibit) {
+		TRACE_ALWAYS("Command execution unwise, data inhibit\n");
+		return B_BUSY;
+	}
+
+	// Calculate total block count from descriptor table for bookkeeping.
+	uint32 totalBytes = 0;
+	for (uint32 i = 0; i < admaEntryCount; i++) {
+		totalBytes += admaTable[i].length;
+	}
+	if (totalBytes == 0) {
+		TRACE_ALWAYS("DoIOADMA2: zero total length\n");
+		return B_OK;
+	}
+
+	// Build a transaction with ADMA2 descriptor table.
+	Transaction* ticket = Transaction::New(command, argument,
+		Command::kR1Type | Command::kDataPresent, transferMode, NULL, true,
+		0, 512, static_cast<uint32>(totalBytes / 512), fTransactionLog.GetNext());
+	if (ticket == nullptr)
+		return B_NO_MEMORY;
+
+	// Attach ADMA2 descriptor table. The worker will resolve the physical
+	// address via get_memory_map at execution time.
+	ticket->adma2Table = admaTable;
+	ticket->adma2EntryCount = admaEntryCount;
+
+	TRACE("DoIOADMA2: %u bytes, %u blocks, %u descriptors\n",
+		totalBytes, ticket->blockCount, admaEntryCount);
+
+	// CAS-swap ticket into mailbox. Always succeeds — worker leaves
+	// fPendingTransaction = nullptr when idle.
+	Transaction* expected = nullptr;
+	__sync_bool_compare_and_swap(&fPendingTransaction, expected, ticket);
+
+	WakeWorker();
+
+	// Wait loop — semaphore fires immediately if worker already finished.
+	while (true) {
+		if (ticket->state == Transaction::kDone) {
+			status_t result = ticket->result;
+			ticket->Release();
+			return result;
+		}
+
+		status_t err = acquire_sem_etc(fCallerSem, 1, B_RELATIVE_TIMEOUT,
+			30000000LL);
+		if (err == B_TIMED_OUT) {
+			TRACE("DoIOADMA2: timed out\n");
+			volatile Transaction* current = fPendingTransaction;
+			if (current == ticket) {
+				__sync_bool_compare_and_swap(&fPendingTransaction, ticket, nullptr);
+			}
+			ticket->Release();
+			return B_TIMED_OUT;
+		}
+	}
+}
+
+
 void
 VirtualControllerState::SyncFromHardware(struct registers* regs)
 {
@@ -582,6 +660,32 @@ SdhciBus::SetBusWidth(int width)
 			panic("Incorrect bitwidth value");
 			return;
 	}
+
+	// eMMC: device-first bus width switch (spec Section 12.3).
+	// Issue CMD6 (MMC_SWITCH) to tell the device about the new width,
+	// wait for busy, THEN set the host register. Reversing this order
+	// corrupts data on the extra lines and is a classic source of
+	// CRC/timeout errors that affect wide-bus eMMC while never
+	// affecting the narrower SD card.
+	if ((fCardType == CARD_TYPE_MMC || fCardType == CARD_TYPE_MMC_EXTENDED_CAPACITY)
+			&& width > 1) {
+		// CMD6 MMC_SWITCH: set EXT_CSD[183] BUS_WIDTH.
+		// Argument: [31:24]=access(3), [23:16]=index(183=0xB7),
+		//           [15:8]=value, [7:0]=0
+		// Value: 1=4-bit, 2=8-bit
+		uint32 cmd6Arg = (3 << 24) | (183 << 16) | (width == 8 ? 2 : 1);
+		TRACE("eMMC bus width switch: CMD6 arg=%#x for %d-bit (device first)\n",
+			cmd6Arg, width);
+		uint32 cmd6Resp;
+		status_t status = ExecuteCommand(MMC_SWITCH, cmd6Arg, &cmd6Resp);
+		if (status != B_OK) {
+			ERROR("eMMC CMD6 bus width switch failed: %s — staying at 1-bit\n",
+				strerror(status));
+			return;
+		}
+		TRACE("eMMC CMD6 bus width switch OK, resp=%#x\n", cmd6Resp);
+	}
+
 	fRegisters->host_control.SetDataTransferWidth(widthBits);
 	fVCState.dataWidthBits = width;
 }
@@ -592,6 +696,15 @@ SdhciBus::SetCardType(card_type type)
 {
 	fCardType = type;
 	fVCState.cardType = type;
+
+	// Keep controller in SDMA mode. ADMA2 is toggled per-transaction in
+	// _ExecuteTransaction so that SDMA commands (e.g., read_ext_csd) work
+	// alongside ADMA2 scatter/gather transfers.
+	if (type == CARD_TYPE_MMC || type == CARD_TYPE_MMC_EXTENDED_CAPACITY) {
+		TRACE("eMMC detected, ADMA2 available%s\n",
+			fRegisters->capabilities.AdvancedDMA() ? ""
+			: " (controller reports no ADMA support!)");
+	}
 }
 
 
@@ -1022,6 +1135,9 @@ SdhciBus::_ExecuteTransaction(Transaction* txn, uint8 replyType,
 
 	fRegisters->argument = txn->argument;
 
+	// Track whether we switched to ADMA2 so we can restore SDMA on exit.
+	bool usedAdma2 = false;
+
 	if (txn->dataPresent) {
 		// Quietly handle zero block count — log and skip DMA. This can
 		// arise from malformed IOOperations or DMAResource translation
@@ -1034,10 +1150,33 @@ SdhciBus::_ExecuteTransaction(Transaction* txn, uint8 replyType,
 			return B_OK;
 		}
 
-		fRegisters->system_address = txn->dmaAddress;
-		fRegisters->block_size.ConfigureTransfer(txn->blockSize,
-			BlockSize::kDmaBoundary512K);
-		fRegisters->block_count = txn->blockCount;
+		if (txn->adma2Table != NULL) {
+			// ADMA2: switch controller to ADMA2 mode, write descriptor table
+			// address, then execute. Per spec Section 14.2: write the table
+			// address to DMA System Address (0x58) before issuing the command.
+			fRegisters->host_control.SetDMAMode(HostControl::kAdma32);
+			usedAdma2 = true;
+			addr_t admaPhys = (addr_t)txn->adma2Table;
+			physical_entry entry;
+			size_t tableSize = txn->adma2EntryCount * sizeof(mmc_adma2_descriptor);
+			if (get_memory_map(txn->adma2Table, tableSize, &entry, 1) == B_OK) {
+				admaPhys = entry.address;
+			}
+			fRegisters->adma_system_address = admaPhys;
+			TRACE("Worker: ADMA2 table phys=%#" B_PRIxADDR " entries=%u\n",
+				admaPhys, txn->adma2EntryCount);
+			// Block size/count still needed for the controller's internal
+			// bookkeeping (timeout calculation, data inhibit tracking).
+			fRegisters->block_size.ConfigureTransfer(txn->blockSize,
+				BlockSize::kDmaBoundary512K);
+			fRegisters->block_count = txn->blockCount;
+		} else {
+			// SDMA: single 32-bit physical address.
+			fRegisters->system_address = txn->dmaAddress;
+			fRegisters->block_size.ConfigureTransfer(txn->blockSize,
+				BlockSize::kDmaBoundary512K);
+			fRegisters->block_count = txn->blockCount;
+		}
 		fRegisters->transfer_mode = txn->transferMode;
 	} else {
 		fRegisters->transfer_mode = txn->transferMode;
@@ -1103,6 +1242,12 @@ SdhciBus::_ExecuteTransaction(Transaction* txn, uint8 replyType,
 			fRegisters->interrupt_status |= SDHCI_INT_DATA_CRC;
 			return B_TIMED_OUT;
 		}
+		if (txn->dataPresent && (intStatus & SDHCI_INT_ADMA_ERROR)) {
+			ERROR("Worker: ADMA error (cmd %d, adma_status=%#02x)\n",
+				txn->command, fRegisters->adma_error_status);
+			fRegisters->interrupt_status |= SDHCI_INT_ADMA_ERROR;
+			return B_TIMED_OUT;
+		}
 		if (intStatus & SDHCI_INT_ERROR) {
 			TRACE("Worker: error status %#x while waiting\n", intStatus);
 			fRegisters->interrupt_status |= SDHCI_INT_ERROR;
@@ -1132,6 +1277,12 @@ SdhciBus::_ExecuteTransaction(Transaction* txn, uint8 replyType,
 		txn->response[1] = fRegisters->response[1];
 		txn->response[2] = fRegisters->response[2];
 		txn->response[3] = fRegisters->response[3];
+	}
+
+	// Restore SDMA mode after ADMA2 transaction. This ensures subsequent
+	// SDMA commands (e.g., read_ext_csd) use the correct address register.
+	if (usedAdma2) {
+		fRegisters->host_control.SetDMAMode(HostControl::kSdma);
 	}
 
 	// Handle R1b busy-wait if needed (e.g. SELECT_DESELECT_CARD, SD_ERASE).
@@ -1272,6 +1423,8 @@ Transaction::Transaction(uint8 command, uint32 argument,
 	blockSize(blockSize),
 	blockCount(blockCount),
 	epoch(epoch),
+	adma2Table(NULL),
+	adma2EntryCount(0),
 	state(kIdle),
 	result(B_OK),
 	fRefCount(1)
@@ -1524,6 +1677,17 @@ read_ext_csd(void* controller, uint16_t rca, uint8_t* buffer)
 {
 	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
 	return bus->ReadExtCsd(rca, buffer);
+}
+
+
+status_t
+do_io_adma2(void* controller, uint8_t command, uint32_t argument,
+	uint16_t transfer_mode, mmc_adma2_descriptor* descriptor_table,
+	uint32_t entry_count)
+{
+	SdhciBus* bus = reinterpret_cast<SdhciBus*>(controller);
+	return bus->DoIOADMA2(command, argument, transfer_mode, descriptor_table,
+		entry_count);
 }
 
 

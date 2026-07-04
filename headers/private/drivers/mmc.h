@@ -83,6 +83,23 @@ enum SDHCI_APPLICATION_COMMANDS {
 };
 
 
+// ADMA2 descriptor — 32-bit scatter/gather entry.
+// Per SDHCI spec v3.00 Section 4.4.1: 8 bytes per descriptor, table aligned to
+// 64-byte boundary. Each entry describes one contiguous physical memory segment.
+typedef struct mmc_adma2_descriptor {
+	uint16_t length;		// Bytes in this segment (max 0x3FFF = 16383)
+	uint8_t attributes;		// 0x06 = valid data; 0x0C = valid + end-of-table
+	uint8_t reserved;		// Must be zero
+	uint32_t address;		// 32-bit physical address (little-endian)
+} __attribute__((packed)) mmc_adma2_descriptor;
+
+// ADMA2 attribute values
+enum {
+	MMC_ADMA2_VALID		= 0x06,
+	MMC_ADMA2_VALID_END	= 0x0C,
+};
+
+
 // Interface between mmc_bus and underlying implementation (sdhci_pci or any
 // other thing that can execute mmc commands)
 typedef struct mmc_bus_interface {
@@ -98,7 +115,11 @@ typedef struct mmc_bus_interface {
 		// Execute a command with no I/O phase
 	status_t (*do_io)(void* controller, uint8_t command,
 		IOOperation* operation, bool offsetAsSectors);
-		// Execute a command that involves a data transfer.
+		// Execute a command that involves a data transfer (SDMA).
+	status_t (*do_io_adma2)(void* controller, uint8_t command, uint32_t argument,
+		uint16_t transfer_mode, mmc_adma2_descriptor* descriptor_table,
+		uint32_t entry_count);
+		// Execute a command using ADMA2 scatter/gather DMA.
 	void (*set_scan_semaphore)(void* controller, sem_id sem);
 		// Pass the semaphore used for device rescan to the bus controller
 	void (*set_bus_width)(void* controller, int width);
@@ -131,13 +152,20 @@ typedef struct mmc_device_interface {
 		// Execute a command with no I/O phase
 	status_t (*do_io)(device_node* controller, void* cookie, uint16_t rca,
 		uint8_t command, IOOperation* operation, bool offsetAsSectors);
-		// Execute a command that involves a data transfer.
+		// Execute a command that involves a data transfer (SDMA).
+	status_t (*do_io_adma2)(device_node* controller, void* cookie, uint16_t rca,
+		uint8_t command, uint32_t argument, uint16_t transfer_mode,
+		mmc_adma2_descriptor* descriptor_table, uint32_t entry_count);
+		// Execute a command using ADMA2 scatter/gather DMA.
 	status_t (*read_ext_csd)(device_node* controller, void* cookie,
 		uint16_t rca, uint8_t* buffer);
 		// Read eMMC EXT_CSD (512 bytes) via CMD8 data read.
 		// Helper because execute_command has no data phase support.
 	void (*set_bus_width)(device_node* controller, void* cookie, int width);
 		// Set the data bus width to 1, 4 or 8 bit mode.
+	status_t (*set_clock)(device_node* controller, void* cookie,
+		uint32_t kilohertz);
+		// Upgrade the bus clock after speed mode switch.
 } mmc_device_interface;
 
 

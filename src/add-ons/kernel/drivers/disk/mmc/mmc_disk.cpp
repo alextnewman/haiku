@@ -29,6 +29,9 @@
 #include <AutoDeleter.h>
 
 
+#include "dma_resources.h"
+
+
 #define TRACE_MMC_DISK
 #ifdef TRACE_MMC_DISK
 #	define TRACE(x...) dprintf("\33[33mmmc_disk:\33[0m " x)
@@ -259,8 +262,82 @@ mmc_disk_execute_iorequest(void* data, IOOperation* operation)
 		command = SD_WRITE_MULTIPLE_BLOCKS;
 	else
 		command = SD_READ_MULTIPLE_BLOCKS;
+
+	bool offsetAsSectors = (info->flags & kIoCommandOffsetAsSectors) != 0;
+
+	// ADMA2 is eMMC-only until proven stable. SD cards stay on SDMA.
+	bool useAdma2 = (info->cardType == CARD_TYPE_MMC
+		|| info->cardType == CARD_TYPE_MMC_EXTENDED_CAPACITY);
+
+	// Build ADMA2 descriptor table from the IOOperation's DMABuffer segments.
+	// This enables scatter-gather DMA: non-contiguous user pages are transferred
+	// directly without bounce buffer copies.
+	DMABuffer* dmaBuf = static_cast<DMABuffer*>(operation->Buffer());
+	if (useAdma2 && dmaBuf != NULL && dmaBuf->VecCount() > 0) {
+		uint32_t vecCount = dmaBuf->VecCount();
+		mmc_adma2_descriptor* admaTable = info->adma2_descriptors;
+
+		// Safety: don't overflow our pre-allocated descriptor pool
+		if (vecCount > info->adma2_descriptor_count) {
+			TRACE("ADMA2: %u segments exceeds pool (%u), falling back\n",
+				vecCount, info->adma2_descriptor_count);
+			admaTable = NULL;
+		}
+
+		// Build descriptor entries from DMA segments
+		for (uint32_t i = 0; admaTable != NULL && i < vecCount; i++) {
+			phys_addr_t addr = dmaBuf->VecAt(i).base;
+			phys_size_t len = dmaBuf->VecAt(i).length;
+
+			// ADMA2 requires 32-bit physical addresses
+			if (addr > UINT32_MAX) {
+				TRACE("ADMA2: segment %u addr 0x%lx exceeds 32-bit, falling back\n",
+					i, (long)addr);
+				admaTable = NULL;
+				break;
+			}
+
+			// ADMA2 max segment size is 16KB (0x3FFF)
+			if (len > 0x3FFF) {
+				TRACE("ADMA2: segment %u len 0x%lx exceeds 16KB, falling back\n",
+					i, (long)len);
+				admaTable = NULL;
+				break;
+			}
+
+			uint8_t attrs = (i == vecCount - 1)
+				? MMC_ADMA2_VALID_END
+				: MMC_ADMA2_VALID;
+
+			admaTable[i].length = static_cast<uint16_t>(len);
+			admaTable[i].attributes = attrs;
+			admaTable[i].reserved = 0;
+			admaTable[i].address = static_cast<uint32_t>(addr);
+		}
+
+		if (admaTable != NULL) {
+			// Transfer mode: dat timeout unit = 2 (1ms), read/write flag
+			uint16_t transferMode = 0x20 | (operation->IsWrite() ? 0x04 : 0x00);
+
+			error = info->mmc->do_io_adma2(info->parent, info->parentCookie,
+				info->rca, command,
+				offsetAsSectors ? (uint32_t)(operation->Offset() / kBlockSize)
+					: (uint32_t)operation->Offset(),
+				transferMode, admaTable, vecCount);
+
+			if (error == B_OK) {
+				info->scheduler->OperationCompleted(operation, B_OK,
+					operation->Length());
+				return B_OK;
+			}
+			TRACE("ADMA2 transfer failed: %s, falling back to SDMA\n",
+				strerror(error));
+		}
+	}
+
+	// Fallback to SDMA (single segment, may use bounce buffer)
 	error = info->mmc->do_io(info->parent, info->parentCookie, info->rca,
-		command, operation, (info->flags & kIoCommandOffsetAsSectors) != 0);
+		command, operation, offsetAsSectors);
 
 	if (error != B_OK) {
 		info->scheduler->OperationCompleted(operation, error, 0);
@@ -399,11 +476,17 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 	info->cardType = deviceType;
 
 	// SD and MMC cards use byte offsets for IO commands, later ones (SDHC,
-	// SDXC, ...) use sectors.
-	if (deviceType == CARD_TYPE_SD || deviceType == CARD_TYPE_MMC)
+	// SDXC, ...) use sectors. eMMC (including extended capacity) uses byte
+	// addressing — sector addressing is optional per JEDEC JESD84-B51 and
+	// not universally supported. We default to byte addressing for reliability.
+	if (deviceType == CARD_TYPE_SD || deviceType == CARD_TYPE_MMC
+			|| deviceType == CARD_TYPE_MMC_EXTENDED_CAPACITY)
 		info->flags = 0;
 	else
 		info->flags = kIoCommandOffsetAsSectors;
+
+	TRACE("cardType=%u, IO addressing: %s\n", deviceType,
+		(info->flags & kIoCommandOffsetAsSectors) != 0 ? "sector" : "byte");
 
 	status_t error;
 
@@ -421,12 +504,29 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 	error = info->dmaResource->Init(info->node, kBlockSize,
 		kDMAResourceBufferCount, kDMAResourceBounceBufferCount);
 	if (error != B_OK) {
-		TRACE("Failed to init DMA resource");
+		TRACE("Failed to init DMA resource: %s\n", strerror(error));
 		delete info->dmaResource;
 		sDeviceManager->put_node(info->parent);
 		free(info);
 		return error;
 	}
+
+	// Pre-allocate ADMA2 scatter/gather descriptor table.
+	// Per SDHCI spec Section 14.2: table must be aligned to a 64-byte boundary.
+	// The SDHCI worker resolves the physical address via get_memory_map at
+	// execution time.
+	info->adma2_descriptor_count = 128;
+	size_t admaSize = info->adma2_descriptor_count * sizeof(mmc_adma2_descriptor);
+	info->adma2_descriptors = static_cast<mmc_adma2_descriptor*>(
+		aligned_alloc(64, admaSize));
+	if (info->adma2_descriptors == NULL) {
+		TRACE("Failed to allocate ADMA2 descriptor table\n");
+		delete info->dmaResource;
+		sDeviceManager->put_node(info->parent);
+		free(info);
+		return B_NO_MEMORY;
+	}
+	memset(info->adma2_descriptors, 0, admaSize);
 
 	info->scheduler = new(std::nothrow) IOSchedulerSimple(info->dmaResource);
 	if (info->scheduler == NULL) {
@@ -520,6 +620,10 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 				" %" PRIx8 " %" PRIx8 "\n", extCsd.ext_csd_revision(),
 				extCsd.data[212], extCsd.data[213], extCsd.data[214],
 				extCsd.data[215]);
+			// Byte [47] = HIGH_CAP_CMD_SET: 0=byte addressing, 1=sector addressing
+			TRACE("EXT_CSD byte [47] HIGH_CAP_CMD_SET: %u (%s addressing)\n",
+				extCsd.data[47],
+				extCsd.data[47] == 1 ? "sector" : "byte");
 			// Dump raw EXT_CSD: SEC_COUNT [215:212] (LE), EXT_CSD_REV [192].
 			TRACE("EXT_CSD raw [208-224]: ");
 			for (int i = 208; i <= 224; i++)
@@ -548,6 +652,42 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 				info->geometry.cylinder_count,
 				info->geometry.head_count,
 				static_cast<uint64>(info->DeviceSize()));
+
+			// Upgrade eMMC from init mode (400kHz, 1-bit) to High-Speed + 8-bit.
+			// Per spec Section 12.4: each change must complete (device → host)
+			// before moving to the next. Speed mode first, then bus width.
+			// EXT_CSD[185] = HS_TIMING: 0=default, 1=HS, 2=DDR52, 3=HS200
+			// EXT_CSD[183] = BUS_WIDTH: 0=1-bit, 1=4-bit, 2=8-bit
+			// All eMMC v4.5+ (EXT_CSD_REV >= 6) support HS timing and 8-bit width.
+			uint8 extCsdRev = extCsd.ext_csd_revision();
+			if (extCsdRev >= 6) {
+				TRACE("Switching eMMC (EXT_CSD_REV=%d) to HS + 8-bit mode\n",
+					extCsdRev);
+
+				// Step 1: switch HS_TIMING to 1 (High-Speed).
+				// Host-side: High-Speed bit in Host Control 1 is already set
+				// during sdhci init (before clock was enabled), per spec req.
+				status = info->mmc->execute_command(info->parent, info->parentCookie,
+					info->rca, MMC_SWITCH,
+					(3 << 24) | (1 << 16) | (185 << 8) | 1, NULL);
+				if (status != B_OK) {
+					ERROR("CMD6 HS timing switch failed: %s, staying at init mode\n",
+						strerror(status));
+				} else {
+					TRACE("HS timing switch OK, upgrading clock to 25MHz\n");
+					// Step 1b: raise the clock (host-side of timing change).
+					info->mmc->set_clock(info->parent, info->parentCookie, 25000);
+
+					// Step 2: switch bus width to 8-bit.
+					// set_bus_width() handles device-first ordering: sends CMD6
+					// for BUS_WIDTH, then sets the host register.
+					info->mmc->set_bus_width(info->parent, info->parentCookie, 8);
+					TRACE("eMMC upgraded to HS + 8-bit @ 25MHz\n");
+				}
+			} else {
+				TRACE("eMMC EXT_CSD_REV=%d < 6, skipping speed/width upgrade\n",
+					extCsdRev);
+			}
 			break;
 		}
 
@@ -575,6 +715,7 @@ mmc_disk_uninit_driver(void* _cookie)
 	mmc_disk_driver_info* info = (mmc_disk_driver_info*)_cookie;
 	delete info->scheduler;
 	delete info->dmaResource;
+	free(info->adma2_descriptors);
 	sDeviceManager->put_node(info->parent);
 	free(info);
 }

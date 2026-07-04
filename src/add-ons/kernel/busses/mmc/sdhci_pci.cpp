@@ -325,6 +325,7 @@ mmc_bus_interface gSDHCIPCIDeviceModule = {
 	.set_clock = set_clock,
 	.execute_command = execute_command,
 	.do_io = do_io,
+	.do_io_adma2 = do_io_adma2,
 	.set_scan_semaphore = set_scan_semaphore,
 	.set_bus_width = set_bus_width,
 	.terminate_bus = terminate_bus,

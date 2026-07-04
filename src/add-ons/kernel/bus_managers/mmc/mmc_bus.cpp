@@ -175,6 +175,20 @@ MMCBus::DoIO(uint16_t rca, uint8_t command, IOOperation* operation,
 }
 
 
+status_t
+MMCBus::DoIOADMA2(uint16_t rca, uint8_t command, uint32_t argument,
+	uint16_t transfer_mode, mmc_adma2_descriptor* descriptor_table,
+	uint32_t entry_count)
+{
+	status_t status = _ActivateDevice(rca);
+	if (status != B_OK)
+		return status;
+
+	return fController->do_io_adma2(fCookie, command, argument, transfer_mode,
+		descriptor_table, entry_count);
+}
+
+
 void
 MMCBus::SetClock(int frequency)
 {
@@ -374,11 +388,14 @@ MMCBus::_DoCardInit(CardInfo* cardInfo)
 		}
 
 		if (status == B_OK && (ocr & (1 << 31)) != 0) {
-			TRACE("Detected MMC card after CMD1\n");
-			if ((ocr & (1 << 30)) != 0)
+			TRACE("Detected MMC card after CMD1, final OCR=%#010x\n", ocr);
+			if ((ocr & (1 << 30)) != 0) {
+				TRACE("  -> bit 30 set: sector addressing negotiated\n");
 				cardType = CARD_TYPE_MMC_EXTENDED_CAPACITY;
-			else
+			} else {
+				TRACE("  -> bit 30 clear: byte addressing (no sector mode)\n");
 				cardType = CARD_TYPE_MMC;
+			}
 		}
 	}
 

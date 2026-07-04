@@ -41,6 +41,11 @@ typedef struct {
 	DMAResource* dmaResource;
 	IOScheduler* scheduler;
 
+	// Pre-allocated ADMA2 descriptor table (scatter-gather entries).
+	// Allocated in 32-bit addressable memory for SDHCI hardware DMA.
+	mmc_adma2_descriptor* adma2_descriptors;
+	uint32_t adma2_descriptor_count;
+
 	off_t DeviceSize() const {
 		return (off_t)geometry.bytes_per_sector * geometry.sectors_per_track
 			* geometry.cylinder_count * geometry.head_count;

@@ -172,6 +172,10 @@ public:
 				status_t		DoIO(uint16_t rca, uint8_t command,
 									IOOperation* operation,
 									bool offsetAsSectors);
+				status_t		DoIOADMA2(uint16_t rca, uint8_t command,
+									uint32_t argument, uint16_t transfer_mode,
+									mmc_adma2_descriptor* descriptor_table,
+									uint32_t entry_count);
 				status_t		ReadExtCsd(uint16_t rca, uint8_t* buffer);
 
 				void			SetClock(int frequency);
