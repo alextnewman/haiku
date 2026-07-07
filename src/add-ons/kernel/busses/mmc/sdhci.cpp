@@ -27,6 +27,12 @@
 #include "mmc.h"
 #include "sdhci.h"
 
+#include <drivers/iosf_mbi.h>
+
+// IOSF-MBI module interface — resolved at runtime via get_module().
+// The module is loaded on demand (lazy) so SDHCI works on non-BayTrail hardware.
+static iosf_mbi_module_info*	sIosfMbiModule = nullptr;
+
 
 // #define TRACE_SDHCI — disabled to reduce syslog noise during data transfers.
 // Re-enable for targeted debugging (eMMC enumeration, etc.)
@@ -46,6 +52,63 @@
 
 device_manager_info* gDeviceManager;
 device_module_info* gMMCBusController;
+
+
+// ============================================================================
+// BayTrail IOSF-MBI OCP timeout fixup
+//
+// Clears the OCP timeout base field (bits [10:8]) in SCCEP register 0x1078.
+// Without this, the controller's over-current protection fires prematurely
+// and kills CMD6 (R1b busy) and all data transfers.
+//
+// Loads the iosf_mbi module on demand — this is a soft dependency so that
+// SDHCI still works on non-BayTrail hardware where the module isn't available.
+// ============================================================================
+
+enum {
+	kIosfSccepUnit		= 0x63,
+	kIosfOcpNetCtrl0	= 0x1078,
+	kIosfOcpTimeoutMask	= 0x00000700,	// bits [10:8]
+};
+
+
+static void
+sdhci_byt_iosf_mbi_ocp_fixup()
+{
+	// Lazy-load the IOSF-MBI module on first use.
+	if (sIosfMbiModule == nullptr) {
+		if (get_module(B_IOSF_MBI_MODULE_NAME,
+				(module_info**)&sIosfMbiModule) != B_OK) {
+			TRACE("BYT IOSF-MBI: module not available\n");
+			return;
+		}
+	}
+
+	uint32_t val;
+
+	if (sIosfMbiModule->read(kIosfSccepUnit, IOSF_MBI_CR_READ, kIosfOcpNetCtrl0, &val)
+			!= B_OK) {
+		TRACE("BYT IOSF-MBI: SCCEP 0x1078 read failed\n");
+		return;
+	}
+
+	TRACE("BYT IOSF-MBI: SCCEP 0x1078 read = 0x%08x\n", val);
+
+	if ((val & kIosfOcpTimeoutMask) == 0) {
+		TRACE("BYT IOSF-MBI: OCP timeout field already clear, skipping write\n");
+		return;
+	}
+
+	val &= ~kIosfOcpTimeoutMask;
+
+	if (sIosfMbiModule->write(kIosfSccepUnit, IOSF_MBI_CR_WRITE, kIosfOcpNetCtrl0, val)
+			!= B_OK) {
+		TRACE("BYT IOSF-MBI: SCCEP 0x1078 write failed\n");
+		return;
+	}
+
+	TRACE("BYT IOSF-MBI: SCCEP 0x1078 written = 0x%08x (OCP timeout cleared)\n", val);
+}
 
 
 static int32
@@ -166,6 +229,13 @@ SdhciBus::SdhciBus(struct registers* registers, uint8 irq, uint32 quirks)
 		ERROR("can't install interrupt handler\n");
 		return;
 	}
+
+	// BayTrail: apply IOSF-MBI OCP timeout fixup before any SDHCI register
+	// access. Without this, the controller's over-current protection fires
+	// too early and kills commands that take longer than a few microseconds
+	// (CMD6 with R1b busy, all data transfers).
+	if (quirks & SDHCI_QUIRK_NEEDS_IOSF_MBI_OCP_FIXUP)
+		sdhci_byt_iosf_mbi_ocp_fixup();
 
 	// First of all, we have to make sure we are in a sane state. The easiest
 	// way is to reset everything.
@@ -362,8 +432,12 @@ SdhciBus::ExecuteCommand(uint8 command, uint32 argument, uint32* response)
 			case SD_SEND_OP_COND:
 				replyType = Command::kR3Type;
 				break;
-			case SD_SET_BUS_WIDTH:
-				replyType = (fCardType == CARD_TYPE_MMC)
+			case MMC_SWITCH:
+				// CMD6 for eMMC uses R1b (busy-terminated). ACMD6 (SD_SET_BUS_WIDTH)
+				// shares enum value 6 but is only reached here for SD cards after
+				// the CMD55 prefix — it uses R1.
+				replyType = (fCardType == CARD_TYPE_MMC
+					|| fCardType == CARD_TYPE_MMC_EXTENDED_CAPACITY)
 					? Command::kR1bType : Command::kR1Type;
 				break;
 			case SD_SEND_RELATIVE_ADDR:
@@ -716,6 +790,37 @@ SdhciBus::PowerOn()
 		return false;
 	}
 
+	if (!_SetBusVoltage())
+		return false;
+
+	// Sync power/clock state back to VCS — regulator stability may have changed.
+	fVCState.SyncFromHardware(fRegisters);
+
+	return true;
+}
+
+
+bool
+SdhciBus::ForcePowerOn()
+{
+	// Apply bus power unconditionally, bypassing the card-presence check.
+	// Soldered eMMC controllers (no detect line) may report bit 16 = 0
+	// after a full software reset, even though the device is permanently
+	// present. RestoreAfterReset() uses this path to recover the bus
+	// after an error-induced TerminateBus().
+	if (!_SetBusVoltage())
+		return false;
+
+	// Sync power/clock state back to VCS — regulator stability may have changed.
+	fVCState.SyncFromHardware(fRegisters);
+
+	return true;
+}
+
+
+bool
+SdhciBus::_SetBusVoltage()
+{
 	uint8 supportedVoltages = fRegisters->capabilities.SupportedVoltages();
 	if ((supportedVoltages & Capabilities::k3v3) != 0)
 		fRegisters->power_control.SetVoltage(PowerControl::k3v3);
@@ -728,10 +833,6 @@ SdhciBus::PowerOn()
 		ERROR("No voltage is supported\n");
 		return false;
 	}
-
-	// Sync power/clock state back to VCS — regulator stability may have changed.
-	fVCState.SyncFromHardware(fRegisters);
-
 	return true;
 }
 
@@ -760,7 +861,14 @@ SdhciBus::RestoreAfterReset()
 {
 	TRACE("Restoring controller after bus reset\n");
 
-	if (PowerOn()) {
+	// Soldered eMMC controllers (no detect line) may report Present State
+	// bit 16 = 0 after a full software reset, even though the device is
+	// permanently present. Use ForcePowerOn() for those controllers so that
+	// recovery after an error-induced TerminateBus() actually restores power.
+	bool powered = (fQuirks & SDHCI_QUIRK_EMMC_HW_RESET)
+		? ForcePowerOn() : PowerOn();
+
+	if (powered) {
 		for (int i = 0; i < 100; i++) {
 			if (fRegisters->present_state.RegulatorStable()) {
 				TRACE("Regulator stable after %d polls\n", i);
@@ -932,8 +1040,9 @@ SdhciBus::Reset()
 void
 SdhciBus::SetClock(int kilohertz, bool allowAuto)
 {
-	if (allowAuto && (fRegisters->host_controller_version.specVersion > 2)) {
-		TRACE("Ignoring set_clock, controller support presets\n");
+	if (allowAuto && (fRegisters->host_controller_version.specVersion > 2)
+			&& !(fQuirks & SDHCI_QUIRK_BROKEN_PRESET_VALUES)) {
+		TRACE("Ignoring set_clock, controller supports presets\n");
 		fRegisters->host_control_2 |= (1 << 15);
 		TRACE("Host control 2 after enabling preset mode: %x\n", fRegisters->host_control_2);
 		return;

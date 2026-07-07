@@ -364,6 +364,7 @@ SYSTEM_ADD_ONS_BUS_MANAGERS = [ FFilterByBuildFeatures
 	ata
 	hyperv@x86,x86_64
 	i2c@x86,x86_64
+	iosf_mbi@x86,x86_64
 	isa@x86,x86_64
 	mmc
 	scsi

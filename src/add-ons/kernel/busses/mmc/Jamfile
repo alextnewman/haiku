@@ -12,4 +12,4 @@ KernelAddon sdhci :
 	sdhci.cpp
 	sdhci_acpi.cpp
 	sdhci_pci.cpp
-;
+	;

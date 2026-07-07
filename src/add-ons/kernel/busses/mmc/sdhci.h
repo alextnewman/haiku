@@ -54,6 +54,11 @@
 		// Power Control register bit 4. Must be toggled before CMD0 for
 		// a clean card state (Section 12.2 of spec).
 
+#define SDHCI_QUIRK_NEEDS_IOSF_MBI_OCP_FIXUP	(1 << 6)
+		// BayTrail: needs IOSF-MBI OCP timeout fixup at probe time.
+		// Without this, the controller's over-current protection fires
+		// prematurely and kills commands taking longer than a few microseconds.
+
 
 // ============================================================================
 // Controller personality interface — abstracts lifecycle quirks and per-command
@@ -456,7 +461,9 @@ class SdhciBus {
 		friend class BayTrailPersonality;
 	private:
 			bool				PowerOn();
+			bool				ForcePowerOn();
 			void				PowerOff();
+			bool				_SetBusVoltage();
 
 		static	status_t			_WorkerThread(void*);
 

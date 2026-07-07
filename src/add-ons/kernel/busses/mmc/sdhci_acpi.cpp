@@ -23,7 +23,7 @@
 #include "sdhci.h"
 
 
-//#define TRACE_SDHCI
+#define TRACE_SDHCI
 #ifdef TRACE_SDHCI
 #	define TRACE(x...) dprintf("\33[33msdhci:\33[0m " x)
 #else
@@ -60,6 +60,7 @@ sdhci_acpi_scan_parse_callback(ACPI_RESOURCE *res, void *context)
 	return B_OK;
 }
 
+
 status_t
 init_bus_acpi(device_node* node, void** bus_cookie)
 {
@@ -73,14 +74,15 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 	device_node* acpiParent = gDeviceManager->get_parent_node(parent);
 	gDeviceManager->get_driver(acpiParent, (driver_module_info**)&acpi,
 			(void**)&device);
-	gDeviceManager->put_node(acpiParent);
-	gDeviceManager->put_node(parent);
 
 	// Detect platform-specific quirks before initializing the bus.
-	// The ACPI HID/UID identifies which BayTrail controller this is.
+	// The ACPI HID/UID lives on acpiParent (the ACPI device node — two
+	// levels up from `node`), not on `node` (the SDHC bus meta-device).
+	// Device topology: PCI bus → ACPI device (HID/UID) → SD Host controller
+	// → SDHC bus (node) → MMC bus root → mmc device → SD card.
 	uint32_t quirks = 0;
 	const char* hid;
-	if (gDeviceManager->get_attr_string(node, ACPI_DEVICE_HID_ITEM, &hid,
+	if (gDeviceManager->get_attr_string(acpiParent, ACPI_DEVICE_HID_ITEM, &hid,
 			false) == B_OK) {
 		// All Intel BayTrail SDHCI controllers share common quirks:
 		//   - Broken preset value registers
@@ -91,13 +93,14 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 			TRACE("BayTrail SDHCI controller detected (HID=%s)\n", hid);
 			quirks = SDHCI_QUIRK_BROKEN_PRESET_VALUES
 				| SDHCI_QUIRK_POWER_ON_DELAY_MS
-				| SDHCI_QUIRK_TIMEOUT_CLOCK_FROM_SD_CLK;
+				| SDHCI_QUIRK_TIMEOUT_CLOCK_FROM_SD_CLK
+				| SDHCI_QUIRK_NEEDS_IOSF_MBI_OCP_FIXUP;
 
 			// BYT eMMC controller: STOP_TRANSMISSION needs busy flag,
 			// and has a dedicated hardware reset line.
 			if (strcmp(hid, "80860F14") == 0) {
 				const char* uid = NULL;
-				gDeviceManager->get_attr_string(node, ACPI_DEVICE_UID_ITEM,
+				gDeviceManager->get_attr_string(acpiParent, ACPI_DEVICE_UID_ITEM,
 					&uid, false);
 				// UID=1 is the primary eMMC controller on BYT.
 				if (uid != NULL && strcmp(uid, "1") == 0) {
@@ -108,6 +111,8 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 			}
 		}
 	}
+	gDeviceManager->put_node(acpiParent);
+	gDeviceManager->put_node(parent);
 
 	// Ignore invalid bars
 	TRACE("Register SD bus\n");

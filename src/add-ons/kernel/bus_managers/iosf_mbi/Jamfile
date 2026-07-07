@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src add-ons kernel bus_managers iosf_mbi ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers ;
+
+KernelAddon iosf_mbi :
+	iosf_mbi.cpp
+	;
